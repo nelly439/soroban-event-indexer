@@ -12,6 +12,7 @@ Works on SQLite (default) and PostgreSQL.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,11 +29,19 @@ from sqlalchemy import (
     create_engine,
     event,
     func,
+    inspect,
     select,
+    text,
+    update,
 )
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+from .decoder import UNDECODABLE_KEY, topic_key
+
+log = logging.getLogger("soroban_indexer.db")
 
 STATE_CURSOR = "cursor"
 STATE_START_LEDGER = "start_ledger"
@@ -41,6 +50,13 @@ STATE_LAST_POLL = "last_poll_at"
 
 #: Rows per INSERT statement.
 INSERT_BATCH_SIZE = 500
+
+#: Topic positions stored in their own filterable column (topic0..topic3).
+TOPIC_POSITIONS = 4
+#: Topic columns added after 0.1.0; :func:`init_db` adds them to older databases.
+ADDED_TOPIC_COLUMNS = ("topic1", "topic2", "topic3")
+#: Rows per batch when backfilling the added topic columns.
+BACKFILL_BATCH_SIZE = 1000
 
 
 class Base(DeclarativeBase):
@@ -60,6 +76,9 @@ class Event(Base):
     tx_hash: Mapped[str | None] = mapped_column(String(64))
     in_successful_contract_call: Mapped[bool | None] = mapped_column(Boolean)
     topic0: Mapped[str | None] = mapped_column(Text)
+    topic1: Mapped[str | None] = mapped_column(Text)
+    topic2: Mapped[str | None] = mapped_column(Text)
+    topic3: Mapped[str | None] = mapped_column(Text)
     topics: Mapped[list[Any]] = mapped_column(JSON, nullable=False)
     value: Mapped[Any] = mapped_column(JSON, nullable=True)
     topics_xdr: Mapped[list[str]] = mapped_column(JSON, nullable=False)
@@ -73,6 +92,8 @@ class Event(Base):
         Index("ix_events_ledger", "ledger"),
         Index("ix_events_contract_ledger", "contract_id", "ledger"),
         Index("ix_events_topic0", "topic0"),
+        Index("ix_events_topic1", "topic1"),
+        Index("ix_events_topic2", "topic2"),
     )
 
     def to_dict(self) -> dict[str, Any]:
@@ -120,9 +141,79 @@ def make_engine(database_url: str) -> Engine:
     return engine
 
 
+def topic_keys(topics: Sequence[Any]) -> list[str | None]:
+    """Filter keys for topic positions 0..3 (see :func:`decoder.topic_key`).
+
+    Missing positions and topics that failed to decode get ``None``.
+    """
+    keys: list[str | None] = []
+    for i in range(TOPIC_POSITIONS):
+        t = topics[i] if i < len(topics) else None
+        undecodable = isinstance(t, dict) and t.get(UNDECODABLE_KEY)
+        keys.append(None if i >= len(topics) or undecodable else topic_key(t))
+    return keys
+
+
 def init_db(engine: Engine) -> None:
-    """Create tables if they do not exist."""
+    """Create tables and indexes if they do not exist, and upgrade older schemas.
+
+    Databases created by 0.1.0 lack the ``topic1``..``topic3`` columns: they
+    are added and filled from the stored decoded topics. Safe to run from
+    several processes at once (the indexer and the API both call it).
+    """
     Base.metadata.create_all(engine)
+    added = _add_missing_topic_columns(engine)
+    if added:
+        _backfill_topic_columns(engine)
+    for index in Base.metadata.tables["events"].indexes:
+        index.create(engine, checkfirst=True)
+
+
+def _add_missing_topic_columns(engine: Engine) -> list[str]:
+    """Add the topic1..topic3 columns if missing. Returns the ones added."""
+    existing = {c["name"] for c in inspect(engine).get_columns("events")}
+    added = []
+    for name in ADDED_TOPIC_COLUMNS:
+        if name in existing:
+            continue
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE events ADD COLUMN {name} TEXT"))
+            added.append(name)
+        except DBAPIError:
+            # Another process added it first; anything else is a real error.
+            if name not in {c["name"] for c in inspect(engine).get_columns("events")}:
+                raise
+    if added:
+        log.info("schema upgrade: added events columns %s", ", ".join(added))
+    return added
+
+
+def _backfill_topic_columns(engine: Engine) -> None:
+    """Fill topic1..topic3 for existing rows from the decoded ``topics`` JSON."""
+    done = 0
+    last_id = ""
+    with Session(engine) as session:
+        while True:
+            batch = session.execute(
+                select(Event.id, Event.topics)
+                .where(Event.id > last_id)
+                .order_by(Event.id)
+                .limit(BACKFILL_BATCH_SIZE)
+            ).all()
+            if not batch:
+                break
+            updates = []
+            for row in batch:
+                keys = topic_keys(row.topics or [])
+                updates.append(
+                    {"id": row.id, "topic1": keys[1], "topic2": keys[2], "topic3": keys[3]}
+                )
+            session.execute(update(Event), updates)
+            session.commit()
+            done += len(batch)
+            last_id = batch[-1].id
+    log.info("schema upgrade: filled topic1..topic3 for %d existing events", done)
 
 
 def make_session_factory(engine: Engine) -> sessionmaker[Session]:
@@ -188,6 +279,9 @@ class EventQuery:
     contract_id: str | None = None
     type: str | None = None
     topic0: str | None = None
+    topic1: str | None = None
+    topic2: str | None = None
+    topic3: str | None = None
     from_ledger: int | None = None
     to_ledger: int | None = None
     limit: int = 50
@@ -201,8 +295,14 @@ def query_events(session: Session, q: EventQuery) -> tuple[list[Event], int]:
         conditions.append(Event.contract_id == q.contract_id)
     if q.type:
         conditions.append(Event.type == q.type)
-    if q.topic0 is not None:
-        conditions.append(Event.topic0 == q.topic0)
+    for column, wanted in (
+        (Event.topic0, q.topic0),
+        (Event.topic1, q.topic1),
+        (Event.topic2, q.topic2),
+        (Event.topic3, q.topic3),
+    ):
+        if wanted is not None:
+            conditions.append(column == wanted)
     if q.from_ledger is not None:
         conditions.append(Event.ledger >= q.from_ledger)
     if q.to_ledger is not None:

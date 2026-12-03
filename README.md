@@ -80,7 +80,7 @@ curl  localhost:8000/contracts
 curl  localhost:8000/stats
 ```
 
-Filters: `contract_id`, `type`, `topic0`, `from_ledger`, `to_ledger`, `limit`
+Filters: `contract_id`, `type`, `topic0`…`topic3`, `from_ledger`, `to_ledger`, `limit`
 (≤ 500), `offset`. Errors always look like
 `{"error": {"code": "...", "message": "..."}}`. See [docs/api.md](docs/api.md).
 
@@ -90,7 +90,7 @@ Filters: `contract_id`, `type`, `topic0`, `from_ledger`, `to_ledger`, `limit`
 | --- | --- |
 | [docs/configuration.md](docs/configuration.md) | Every environment variable, choosing a start ledger. |
 | [docs/api.md](docs/api.md) | Endpoints, parameters, response and error shapes. |
-| [docs/decoding.md](docs/decoding.md) | How `SCVal` XDR maps to JSON; big integers; `topic0` matching. |
+| [docs/decoding.md](docs/decoding.md) | How `SCVal` XDR maps to JSON; big integers; topic filters. |
 | [docs/operations.md](docs/operations.md) | Guarantees, retention window, CLI, backups, monitoring. |
 | [docs/TESTNET_VERIFICATION.md](docs/TESTNET_VERIFICATION.md) | A recorded run on the real testnet: deploy, emit, index, query, screenshots. |
 | [examples/demo-contract](examples/demo-contract) | A tiny Soroban contract that emits `increment` and `transfer` events to index. |

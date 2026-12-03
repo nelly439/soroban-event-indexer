@@ -8,6 +8,10 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `GET /events` filters `topic1`, `topic2` and `topic3` (exact match, same rules
+  as `topic0`), e.g. `?topic0=transfer&topic1=G…` for the transfers sent by one
+  account. Existing databases are upgraded on start: the columns are added and
+  filled from the stored decoded topics.
 - Retry delays after RPC errors are jittered: each wait is random between half
   and all of the current backoff.
 - `examples/demo-contract`: a small Soroban contract (soroban-sdk 29) that

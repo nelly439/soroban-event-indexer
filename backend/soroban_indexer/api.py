@@ -243,6 +243,15 @@ def create_app(config: Config | None = None, engine: Engine | None = None) -> Fa
                 )
             ),
         ] = None,
+        topic1: Annotated[
+            str | None, Query(description="Exact match on the second topic (as topic0).")
+        ] = None,
+        topic2: Annotated[
+            str | None, Query(description="Exact match on the third topic (as topic0).")
+        ] = None,
+        topic3: Annotated[
+            str | None, Query(description="Exact match on the fourth topic (as topic0).")
+        ] = None,
         from_ledger: Annotated[int | None, Query(ge=0, description="Inclusive.")] = None,
         to_ledger: Annotated[int | None, Query(ge=0, description="Inclusive.")] = None,
         limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 50,
@@ -259,6 +268,9 @@ def create_app(config: Config | None = None, engine: Engine | None = None) -> Fa
                 contract_id=contract_id,
                 type=type,
                 topic0=topic0,
+                topic1=topic1,
+                topic2=topic2,
+                topic3=topic3,
                 from_ledger=from_ledger,
                 to_ledger=to_ledger,
                 limit=limit,

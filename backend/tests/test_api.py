@@ -137,6 +137,21 @@ def test_filter_topic0_non_string(client):
     assert ids_of(r) == [SEED[3]["id"]]
 
 
+def test_filter_topic1_address(client):
+    r = client.get("/events", params={"topic1": ALICE})
+    assert set(ids_of(r)) == {SEED[0]["id"], SEED[1]["id"], SEED[2]["id"]}
+
+
+def test_filter_topic2_and_topic0_combined(client):
+    r = client.get("/events", params={"topic0": "transfer", "topic2": BOB})
+    assert set(ids_of(r)) == {SEED[0]["id"], SEED[1]["id"]}
+    assert client.get("/events", params={"topic0": "mint", "topic2": BOB}).json()["total"] == 0
+
+
+def test_filter_topic3_matches_nothing_in_seed(client):
+    assert client.get("/events", params={"topic3": ALICE}).json()["total"] == 0
+
+
 def test_filter_ledger_range(client):
     r = client.get("/events", params={"from_ledger": 101, "to_ledger": 103})
     assert sorted(e["ledger"] for e in r.json()["items"]) == [101, 102, 103, 103]

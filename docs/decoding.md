@@ -50,16 +50,20 @@ failing part is replaced by a marker and `decode_ok` is set to `false`:
 `GET /stats` reports the number of such events as `undecodable_events`, and the
 dashboard highlights them.
 
-## The `topic0` filter
+## Topic filters (`topic0` … `topic3`)
 
-The first topic of an event is usually its name (`transfer`, `mint`, `swap`, …).
-It is stored in an indexed column so `GET /events?topic0=...` is fast. Matching
-is exact on the decoded value:
+The first topic of an event is usually its name (`transfer`, `mint`, `swap`, …);
+the next ones are often addresses (for a SEP-41 `transfer`: `from`, then `to`).
+The first four topics are stored in their own columns, so
+`GET /events?topic0=transfer&topic1=G…` finds the transfers sent by one account.
+`topic0`, `topic1` and `topic2` are indexed; `topic3` is not. Matching is exact
+on the decoded value, the same for every position:
 
 * strings, symbols, addresses and bytes match verbatim: `topic0=transfer`,
   `topic0=GAAZ…`, `topic0=0xdeadbeef`;
 * anything else matches its compact JSON: `topic0=42`, `topic0=true`,
   `topic0=["a",1]` (URL-encode it).
 
-Events with no topics, or whose first topic could not be decoded, never match
-a `topic0` filter.
+An event never matches a filter on a position it does not have (an event with
+two topics never matches `topic2`), or on a topic that could not be decoded.
+Topics after the fourth are kept in `topics` but cannot be filtered on.

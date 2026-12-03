@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from . import db
 from .config import Config
-from .decoder import decode_or_marker, topic_key
+from .decoder import decode_or_marker
 from .rpc import EventsPage, RawEvent, RetentionWindowError, RpcClient, RpcError
 
 log = logging.getLogger("soroban_indexer.indexer")
@@ -59,9 +59,7 @@ def event_to_row(ev: RawEvent) -> dict[str, Any]:
         topics.append(value)
         ok = ok and t_ok
     value, v_ok = decode_or_marker(ev.value_xdr)
-    topic0_ok = bool(ev.topic_xdr) and not (
-        isinstance(topics[0], dict) and topics[0].get("$undecodable")
-    )
+    keys = db.topic_keys(topics)
     return {
         "id": ev.id,
         "ledger": ev.ledger,
@@ -70,7 +68,10 @@ def event_to_row(ev: RawEvent) -> dict[str, Any]:
         "type": ev.type,
         "tx_hash": ev.tx_hash,
         "in_successful_contract_call": ev.in_successful_contract_call,
-        "topic0": topic_key(topics[0]) if topic0_ok else None,
+        "topic0": keys[0],
+        "topic1": keys[1],
+        "topic2": keys[2],
+        "topic3": keys[3],
         "topics": topics,
         "value": value,
         "topics_xdr": list(ev.topic_xdr),

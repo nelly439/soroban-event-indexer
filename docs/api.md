@@ -40,7 +40,8 @@ Events, newest first (ledger descending, then id descending).
 | --- | --- | --- |
 | `contract_id` | string | Exact contract address (`C...`). |
 | `type` | `contract` \| `system` \| `diagnostic` | Event type. |
-| `topic0` | string | Exact match on the first decoded topic (see [decoding.md](decoding.md#the-topic0-filter)). |
+| `topic0` | string | Exact match on the first decoded topic (see [decoding.md](decoding.md#topic-filters-topic0--topic3)). |
+| `topic1`, `topic2`, `topic3` | string | Exact match on the second, third and fourth topic, same rules as `topic0`. |
 | `from_ledger` | integer ≥ 0 | Inclusive lower bound. |
 | `to_ledger` | integer ≥ 0 | Inclusive upper bound. |
 | `limit` | 1–500, default 50 | Page size. |

@@ -78,6 +78,20 @@ runs the stack on PostgreSQL.
 Switching databases does not migrate data: point `DATABASE_URL` at the new
 database and the indexer starts again from `START_LEDGER`.
 
+## Upgrading
+
+Both `index` and `serve` (and `init-db`) upgrade the database schema on start.
+From 0.1.0 the upgrade adds the `topic1`, `topic2` and `topic3` columns and
+fills them from the stored decoded topics, in batches of 1000 rows. It logs:
+
+```
+INFO soroban_indexer.db: schema upgrade: added events columns topic1, topic2, topic3
+INFO soroban_indexer.db: schema upgrade: filled topic1..topic3 for 64 existing events
+```
+
+Take a backup first on large databases. The upgrade is safe to run from
+several processes at once.
+
 ## Backups
 
 * SQLite: `sqlite3 soroban_events.db ".backup backup.db"` (safe while running).

@@ -330,3 +330,20 @@ def test_poll_once_stops_between_pages_when_asked(session_factory):
     rest = ix.poll_once()
     assert first.new_events + rest.new_events == 10
     assert count(session_factory) == 10
+
+
+def test_event_to_row_sets_topic_columns():
+    row = event_to_row(RawEvent.from_rpc(rpc_event(5)))  # transfer, ALICE, BOB
+    assert (row["topic0"], row["topic1"], row["topic2"], row["topic3"]) == (
+        "transfer",
+        ALICE,
+        BOB,
+        None,
+    )
+
+
+def test_event_to_row_undecodable_topic_has_no_key():
+    good = scval.to_symbol("transfer").to_xdr()
+    row = event_to_row(RawEvent.from_rpc(rpc_event(5, topic_xdr=[good, "garbage"])))
+    assert row["topic0"] == "transfer"
+    assert row["topic1"] is None
