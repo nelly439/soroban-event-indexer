@@ -7,7 +7,7 @@ COMPOSE := docker compose
         build demo up up-postgres up-demo down clean
 
 help:  ## Show this help
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
+	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
 
 install:  ## Create the backend venv and install frontend deps
 	test -d backend/.venv || python3 -m venv backend/.venv
