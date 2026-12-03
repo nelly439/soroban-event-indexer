@@ -33,7 +33,7 @@ typecheck:  ## mypy (strict) + tsc
 	cd backend && .venv/bin/mypy soroban_indexer
 	cd frontend && npx tsc -b
 
-docs-check:  ## Verify docs/.env.example match the code's ENV_VARS
+docs-check:  ## Check docs: env vars, make targets, API routes, relative links
 	$(PY) scripts/docs_check.py
 
 check: lint typecheck docs-check test e2e  ## Everything CI runs

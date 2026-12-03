@@ -99,7 +99,7 @@ Filters: `contract_id`, `type`, `topic0`, `from_ledger`, `to_ledger`, `limit`
 backend/      Python package soroban_indexer (indexer, decoder, API, CLI) + unit tests
 frontend/     React + TypeScript dashboard (Vite), served by nginx in Docker
 tests-e2e/    Fake Stellar RPC server and end-to-end tests that run the real CLI
-scripts/      docs_check.py (keeps docs in sync with code), demo.sh
+scripts/      docs_check.py (env vars, make targets, API routes, links in docs), demo.sh
 docs/         User documentation
 ```
 
