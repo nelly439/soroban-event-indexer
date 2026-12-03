@@ -4,7 +4,7 @@ BIN     := backend/.venv/bin
 COMPOSE := docker compose
 
 .PHONY: help install test test-backend test-frontend e2e lint typecheck docs-check check \
-        build demo up up-postgres up-demo down clean
+        build demo up up-postgres up-demo down clean testnet-smoke
 
 help:  ## Show this help
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -37,6 +37,9 @@ docs-check:  ## Check docs: env vars, make targets, API routes, relative links
 	$(PY) scripts/docs_check.py
 
 check: lint typecheck docs-check test e2e  ## Everything CI runs
+
+testnet-smoke:  ## NEEDS NETWORK: index real testnet events and check the API
+	$(PY) scripts/testnet_smoke.py
 
 build:  ## Build the frontend bundle
 	cd frontend && npm run build
