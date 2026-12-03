@@ -92,6 +92,8 @@ Filters: `contract_id`, `type`, `topic0`, `from_ledger`, `to_ledger`, `limit`
 | [docs/api.md](docs/api.md) | Endpoints, parameters, response and error shapes. |
 | [docs/decoding.md](docs/decoding.md) | How `SCVal` XDR maps to JSON; big integers; `topic0` matching. |
 | [docs/operations.md](docs/operations.md) | Guarantees, retention window, CLI, backups, monitoring. |
+| [docs/TESTNET_VERIFICATION.md](docs/TESTNET_VERIFICATION.md) | A recorded run on the real testnet: deploy, emit, index, query, screenshots. |
+| [examples/demo-contract](examples/demo-contract) | A tiny Soroban contract that emits `increment` and `transfer` events to index. |
 
 ## Repository layout
 
@@ -99,8 +101,10 @@ Filters: `contract_id`, `type`, `topic0`, `from_ledger`, `to_ledger`, `limit`
 backend/      Python package soroban_indexer (indexer, decoder, API, CLI) + unit tests
 frontend/     React + TypeScript dashboard (Vite), served by nginx in Docker
 tests-e2e/    Fake Stellar RPC server and end-to-end tests that run the real CLI
-scripts/      docs_check.py (env vars, make targets, API routes, links in docs), demo.sh
+scripts/      docs_check.py (env vars, make targets, API routes, links in docs), demo.sh,
+              testnet_smoke.py
 docs/         User documentation
+examples/     demo-contract: Soroban contract (Rust) used for the testnet verification
 ```
 
 ## Development
@@ -109,6 +113,7 @@ docs/         User documentation
 make check        # lint, mypy --strict, tsc, docs check, unit tests, e2e tests
 make test         # unit tests only (backend + frontend)
 make e2e          # end-to-end tests
+make testnet-smoke   # needs network: index real testnet events and check the API
 ```
 
 Backend unit tests run on SQLite by default. Set
