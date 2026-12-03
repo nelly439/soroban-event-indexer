@@ -54,6 +54,22 @@ jobs:
           backend/.venv/bin/pip install --no-deps -e backend
       - run: cd backend && .venv/bin/pytest
 
+  demo-contract:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/demo-contract
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      # Building the .wasm needs the Stellar CLI (`stellar contract build`):
+      # soroban-sdk 29 refuses a plain `cargo build` for wasm targets.
+      - run: cargo test
+
   frontend:
     runs-on: ubuntu-latest
     defaults:
