@@ -187,6 +187,69 @@ def ids_of_json(body):
     return [e["id"] for e in body["items"]]
 
 
+def walk_with_cursor(client, **params):
+    """Follow next_cursor to the end; return (ids, number of requests)."""
+    ids, cursor, requests = [], None, 0
+    while True:
+        q = dict(params, **({"cursor": cursor} if cursor else {}))
+        body = client.get("/events", params=q).json()
+        requests += 1
+        ids += ids_of_json(body)
+        cursor = body["next_cursor"]
+        if cursor is None:
+            return ids, requests
+
+
+@pytest.mark.parametrize("limit", [1, 2, 4, 6, 7])
+def test_cursor_pagination_visits_every_event_once_in_order(client, limit):
+    everything = ids_of_json(client.get("/events", params={"limit": 500}).json())
+    ids, requests = walk_with_cursor(client, limit=limit)
+    assert ids == everything
+    assert requests == -(-len(SEED) // limit)  # no empty trailing page
+
+
+def test_cursor_pagination_with_filters(client):
+    ids, _ = walk_with_cursor(client, limit=1, contract_id=TOKEN)
+    assert ids == ids_of_json(client.get("/events", params={"contract_id": TOKEN}).json())
+
+
+def test_next_cursor_null_on_last_page(client):
+    body = client.get("/events", params={"limit": 500}).json()
+    assert body["next_cursor"] is None
+
+
+def test_cursor_is_stable_when_new_events_arrive(client, session_factory):
+    first = client.get("/events", params={"limit": 2}).json()
+    with session_factory() as s:  # a newer event lands between two page requests
+        db.insert_events_ignore_duplicates(s, [event_to_row(RawEvent.from_rpc(rpc_event(999)))])
+        s.commit()
+    second = client.get("/events", params={"limit": 2, "cursor": first["next_cursor"]}).json()
+    by_offset = client.get("/events", params={"limit": 2, "offset": 2}).json()
+    expected = ids_of_json(client.get("/events", params={"limit": 500}).json())[3:5]
+    assert ids_of_json(second) == expected  # continues right after page one
+    assert ids_of_json(by_offset) != expected  # offset paging shifted by the new event
+
+
+def test_with_total_false_skips_count(client):
+    body = client.get("/events", params={"limit": 2, "with_total": "false"}).json()
+    assert body["total"] is None
+    assert len(body["items"]) == 2 and body["next_cursor"]
+
+
+@pytest.mark.parametrize("cursor", ["!!!", "bm90LWEtY3Vyc29y", "MTA6", "eDp5"])
+def test_invalid_cursor_is_400(client, cursor):
+    r = client.get("/events", params={"cursor": cursor})
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "bad_request"
+    assert "cursor" in r.json()["error"]["message"]
+
+
+def test_cursor_and_offset_together_is_400(client):
+    cursor = client.get("/events", params={"limit": 1}).json()["next_cursor"]
+    r = client.get("/events", params={"cursor": cursor, "offset": 1})
+    assert r.status_code == 400
+
+
 @pytest.mark.parametrize(
     "params", [{"limit": 0}, {"limit": 501}, {"offset": -1}, {"from_ledger": "x"}]
 )

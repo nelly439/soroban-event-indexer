@@ -19,9 +19,11 @@ export interface IndexedEvent {
 
 export interface EventsPage {
   items: IndexedEvent[];
+  /** Always a number here: the dashboard never sends `with_total=false`. */
   total: number;
   limit: number;
   offset: number;
+  next_cursor: string | null;
 }
 
 export interface Contract {

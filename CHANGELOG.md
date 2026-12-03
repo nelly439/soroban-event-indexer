@@ -8,6 +8,10 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Cursor pagination for `GET /events`: every response has `next_cursor`; pass
+  it back as `cursor` to continue. Stable when new events arrive and fast on
+  deep pages. `with_total=false` skips the `COUNT(*)`. Offset paging still
+  works.
 - `GET /events` filters `topic1`, `topic2` and `topic3` (exact match, same rules
   as `topic0`), e.g. `?topic0=transfer&topic1=G…` for the transfers sent by one
   account. Existing databases are upgraded on start: the columns are added and

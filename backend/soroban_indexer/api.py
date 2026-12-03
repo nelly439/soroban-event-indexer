@@ -6,6 +6,8 @@ below at runtime; with postponed evaluation it would mistake the session
 dependency for a query parameter.
 """
 
+import base64
+import binascii
 import logging
 from collections.abc import Iterator
 from typing import Annotated, Any, Literal
@@ -74,9 +76,14 @@ class EventsPageOut(BaseModel):
     """A page of events, newest first."""
 
     items: list[EventOut]
-    total: int = Field(description="Number of events matching the filters.")
+    total: int | None = Field(
+        description="Number of events matching the filters; null if `with_total=false`."
+    )
     limit: int
     offset: int
+    next_cursor: str | None = Field(
+        description="Pass as `cursor` to get the next page; null on the last page."
+    )
 
 
 class ContractOut(BaseModel):
@@ -113,6 +120,28 @@ class StatsOut(BaseModel):
     undecodable_events: int
     events_by_type: dict[str, int]
     indexer: IndexerStatus
+
+
+# --- cursors -------------------------------------------------------------------
+
+
+def encode_cursor(ledger: int, event_id: str) -> str:
+    """Opaque cursor for the position just after ``(ledger, event_id)``."""
+    return base64.urlsafe_b64encode(f"{ledger}:{event_id}".encode()).decode().rstrip("=")
+
+
+def decode_cursor(cursor: str) -> tuple[int, str]:
+    """Inverse of :func:`encode_cursor`. Raises :class:`ApiError` (400) if invalid."""
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
+        ledger, event_id = raw.split(":", 1)
+        if not event_id:
+            raise ValueError("empty id")
+        return int(ledger), event_id
+    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+        raise ApiError(
+            400, "bad_request", "invalid cursor: use a next_cursor value returned by this API"
+        ) from exc
 
 
 # --- errors --------------------------------------------------------------------
@@ -256,13 +285,30 @@ def create_app(config: Config | None = None, engine: Engine | None = None) -> Fa
         to_ledger: Annotated[int | None, Query(ge=0, description="Inclusive.")] = None,
         limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 50,
         offset: Annotated[int, Query(ge=0)] = 0,
+        cursor: Annotated[
+            str | None,
+            Query(
+                max_length=200,
+                description="`next_cursor` from the previous page. Cannot be used with offset.",
+            ),
+        ] = None,
+        with_total: Annotated[
+            bool, Query(description="Count matching events (`total`). Set false to skip it.")
+        ] = True,
     ) -> EventsPageOut:
-        """List events, newest first (ledger desc, then id desc)."""
+        """List events, newest first (ledger desc, then id desc).
+
+        Page with `cursor` (recommended: stable and fast on deep pages) or with
+        `offset`.
+        """
         if from_ledger is not None and to_ledger is not None and from_ledger > to_ledger:
             raise ApiError(
                 400, "bad_request", "from_ledger must be less than or equal to to_ledger"
             )
-        rows, total = db.query_events(
+        if cursor is not None and offset:
+            raise ApiError(400, "bad_request", "use either cursor or offset, not both")
+        after = decode_cursor(cursor) if cursor is not None else None
+        page = db.query_events(
             session,
             db.EventQuery(
                 contract_id=contract_id,
@@ -275,13 +321,17 @@ def create_app(config: Config | None = None, engine: Engine | None = None) -> Fa
                 to_ledger=to_ledger,
                 limit=limit,
                 offset=offset,
+                after=after,
+                with_total=with_total,
             ),
         )
+        last = page.rows[-1] if page.rows else None
         return EventsPageOut(
-            items=[EventOut(**r.to_dict()) for r in rows],
-            total=total,
+            items=[EventOut(**r.to_dict()) for r in page.rows],
+            total=page.total,
             limit=limit,
             offset=offset,
+            next_cursor=encode_cursor(last.ledger, last.id) if page.has_more and last else None,
         )
 
     @app.get(

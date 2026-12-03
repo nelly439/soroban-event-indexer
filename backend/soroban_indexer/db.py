@@ -26,10 +26,12 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    and_,
     create_engine,
     event,
     func,
     inspect,
+    or_,
     select,
     text,
     update,
@@ -286,10 +288,32 @@ class EventQuery:
     to_ledger: int | None = None
     limit: int = 50
     offset: int = 0
+    #: Keyset position ``(ledger, id)``: only return events strictly after it
+    #: in newest-first order. Use with ``offset=0``.
+    after: tuple[int, str] | None = None
+    #: Run the ``COUNT(*)`` for ``total``. It scans every matching row.
+    with_total: bool = True
 
 
-def query_events(session: Session, q: EventQuery) -> tuple[list[Event], int]:
-    """Return ``(page, total)`` for the filters in ``q``, newest first."""
+@dataclass
+class EventPage:
+    """Result of :func:`query_events`."""
+
+    rows: list[Event]
+    #: Number of events matching the filters (ignoring ``after``), or ``None``
+    #: if ``with_total`` was false.
+    total: int | None
+    #: True if more events follow the last row.
+    has_more: bool
+
+
+def query_events(session: Session, q: EventQuery) -> EventPage:
+    """Return one page of events for the filters in ``q``, newest first.
+
+    Order is ``ledger DESC, id DESC``. ``q.after`` continues after a previous
+    page (keyset pagination): it stays fast on deep pages, and events indexed
+    between two requests do not shift the pages.
+    """
     conditions = []
     if q.contract_id:
         conditions.append(Event.contract_id == q.contract_id)
@@ -308,15 +332,23 @@ def query_events(session: Session, q: EventQuery) -> tuple[list[Event], int]:
     if q.to_ledger is not None:
         conditions.append(Event.ledger <= q.to_ledger)
 
-    total = session.scalar(select(func.count()).select_from(Event).where(*conditions)) or 0
+    total = None
+    if q.with_total:
+        total = int(session.scalar(select(func.count()).select_from(Event).where(*conditions)) or 0)
+    if q.after is not None:
+        ledger, event_id = q.after
+        conditions.append(
+            or_(Event.ledger < ledger, and_(Event.ledger == ledger, Event.id < event_id))
+        )
     stmt = (
         select(Event)
         .where(*conditions)
         .order_by(Event.ledger.desc(), Event.id.desc())
-        .limit(q.limit)
+        .limit(q.limit + 1)  # one extra row tells whether another page exists
         .offset(q.offset)
     )
-    return list(session.scalars(stmt)), int(total)
+    rows = list(session.scalars(stmt))
+    return EventPage(rows=rows[: q.limit], total=total, has_more=len(rows) > q.limit)
 
 
 def list_contracts(session: Session) -> list[dict[str, Any]]:

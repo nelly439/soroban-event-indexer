@@ -17,7 +17,13 @@ export const event: IndexedEvent = {
   decode_ok: true,
 };
 
-export const page: EventsPage = { items: [event], total: 1, limit: 50, offset: 0 };
+export const page: EventsPage = {
+  items: [event],
+  total: 1,
+  limit: 50,
+  offset: 0,
+  next_cursor: null,
+};
 
 export const contracts: { items: Contract[] } = {
   items: [{ contract_id: TOKEN, event_count: 7, first_ledger: 900, last_ledger: 1000 }],

@@ -45,7 +45,9 @@ Events, newest first (ledger descending, then id descending).
 | `from_ledger` | integer ≥ 0 | Inclusive lower bound. |
 | `to_ledger` | integer ≥ 0 | Inclusive upper bound. |
 | `limit` | 1–500, default 50 | Page size. |
-| `offset` | integer ≥ 0, default 0 | Rows to skip. |
+| `offset` | integer ≥ 0, default 0 | Rows to skip. Cannot be combined with `cursor`. |
+| `cursor` | string | `next_cursor` from the previous response: continue after it. |
+| `with_total` | boolean, default `true` | `false` skips counting the matching events; `total` is then `null`. |
 
 ```sh
 curl 'http://localhost:8000/events?topic0=transfer&limit=2'
@@ -71,7 +73,8 @@ curl 'http://localhost:8000/events?topic0=transfer&limit=2'
   ],
   "total": 37,
   "limit": 2,
-  "offset": 0
+  "offset": 0,
+  "next_cursor": "MTAwMTowMDA0Mjk5MjYyMjY3MzkyMDAwLTAwMDAwMDAwMDA"
 }
 ```
 
@@ -80,8 +83,27 @@ versions, which no longer return that field (checked on testnet, protocol 30,
 2026-11-30). Stellar RPC v23.0.0 deprecated it and announced its removal
 (stellar-rpc release notes, #4590). `null` means "not reported", not "failed".
 
-`total` is the number of events matching the filters, so clients can page with
-`offset += limit` until `offset >= total`.
+#### Paging
+
+Two ways to page through results:
+
+* **Cursor (recommended).** Each response has `next_cursor`. Pass it back as
+  `cursor` (with the same filters) to get the next page. It is `null` on the
+  last page. A cursor marks a position, not a row count, so it stays fast on
+  deep pages, and events indexed between two requests do not shift the
+  pages: you never see an event twice or skip one. Add `with_total=false` to
+  skip the `COUNT(*)`, which reads every matching row on large tables.
+
+  ```sh
+  curl 'http://localhost:8000/events?topic0=transfer&limit=100&with_total=false'
+  curl 'http://localhost:8000/events?topic0=transfer&limit=100&with_total=false&cursor=MTAwMTow…'
+  ```
+
+  Treat the cursor as opaque. A malformed cursor returns `400 bad_request`.
+
+* **Offset.** `offset += limit` until `offset >= total`. Simple, but deep
+  offsets get slower, and new events arriving at the top shift every page by
+  one.
 
 ### `GET /events/{id}`
 

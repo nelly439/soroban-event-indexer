@@ -81,7 +81,7 @@ curl  localhost:8000/stats
 ```
 
 Filters: `contract_id`, `type`, `topic0`…`topic3`, `from_ledger`, `to_ledger`, `limit`
-(≤ 500), `offset`. Errors always look like
+(≤ 500), `offset`, `cursor` (pass back `next_cursor`), `with_total`. Errors always look like
 `{"error": {"code": "...", "message": "..."}}`. See [docs/api.md](docs/api.md).
 
 ## Documentation
