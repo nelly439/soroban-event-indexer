@@ -39,6 +39,20 @@ The indexer keeps retrying (so it recovers if you swap `RPC_URL` to a node with
 longer retention), but it will not skip ahead on its own: losing events must be
 your decision. Follow the printed instructions.
 
+The same check covers `START_LEDGER` on a first run. Current RPC nodes answer
+both a too-old and a future start ledger with
+`startLedger must be within the ledger range: <oldest> - <latest>`; the indexer
+tells the two apart and prints the matching fix, for example (real output from
+testnet, 2026-12-03):
+
+```
+START_LEDGER=100 is older than the oldest ledger the RPC node keeps; the node
+currently serves ledgers 5934462..6055421. How to fix: Set START_LEDGER to
+5934462 or later, ...
+START_LEDGER=999999999 is newer than the latest ledger the RPC node has seen; ...
+How to fix: Set START_LEDGER to 6055422 or earlier (check the network: ...
+```
+
 ## CLI
 
 ```text

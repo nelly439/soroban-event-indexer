@@ -16,8 +16,16 @@ import httpx
 #: Stellar RPC limits: 5 contract IDs per filter, 5 filters per request.
 CONTRACT_IDS_PER_FILTER = 5
 
-_RETENTION_RE = re.compile(
-    r"must be between the oldest ledger:\s*(\d+)\s*and the latest ledger:\s*(\d+)", re.I
+#: Messages a Stellar RPC node returns when ``startLedger`` (or a cursor) is
+#: outside the ledgers it serves. Each captures (oldest, latest).
+_RETENTION_RES = (
+    # Older RPC versions.
+    re.compile(
+        r"must be between the oldest ledger:\s*(\d+)\s*and the latest ledger:\s*(\d+)", re.I
+    ),
+    # Current RPC (seen on testnet, protocol 30): "startLedger must be within the
+    # ledger range: 5884825 - 6005784". Also returned for a start ledger in the future.
+    re.compile(r"must be within the ledger range:\s*(\d+)\s*-\s*(\d+)", re.I),
 )
 
 
@@ -177,11 +185,12 @@ class RpcClient:
             err = payload["error"]
             message = str(err.get("message", err)) if isinstance(err, dict) else str(err)
             code = err.get("code") if isinstance(err, dict) else None
-            match = _RETENTION_RE.search(message)
-            if match:
-                raise RetentionWindowError(
-                    f"{method}: {message}", int(match.group(1)), int(match.group(2))
-                )
+            for pattern in _RETENTION_RES:
+                match = pattern.search(message)
+                if match:
+                    raise RetentionWindowError(
+                        f"{method}: {message}", int(match.group(1)), int(match.group(2))
+                    )
             raise RpcError(f"{method}: RPC error {code}: {message}", code=code)
         result = payload.get("result")
         if not isinstance(result, dict):

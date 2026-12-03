@@ -135,6 +135,16 @@ def test_retention_window_error_is_detected():
     assert exc.value.latest_ledger == 2000
 
 
+def test_retention_window_error_current_rpc_wording():
+    # Verbatim from soroban-testnet.stellar.org (protocol 30), 2026-11-30.
+    msg = "startLedger must be within the ledger range: 5884825 - 6005784"
+    rec = Recorder({"jsonrpc": "2.0", "id": 1, "error": {"code": -32600, "message": msg}})
+    with pytest.raises(RetentionWindowError) as exc:
+        client(rec).get_events(start_ledger=100)
+    assert exc.value.oldest_ledger == 5884825
+    assert exc.value.latest_ledger == 6005784
+
+
 def test_string_error_payload():
     rec = Recorder({"jsonrpc": "2.0", "id": 1, "error": "boom"})
     with pytest.raises(RpcError, match="boom"):

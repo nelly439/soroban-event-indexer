@@ -74,6 +74,11 @@ curl 'http://localhost:8000/events?topic0=transfer&limit=2'
 }
 ```
 
+`in_successful_contract_call` is `null` for events indexed from current RPC
+versions, which no longer return that field (checked on testnet, protocol 30,
+2026-11-30). Stellar RPC v23.0.0 deprecated it and announced its removal
+(stellar-rpc release notes, #4590). `null` means "not reported", not "failed".
+
 `total` is the number of events matching the filters, so clients can page with
 `offset += limit` until `offset >= total`.
 

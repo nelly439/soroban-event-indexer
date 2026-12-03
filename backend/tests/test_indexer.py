@@ -211,6 +211,18 @@ def test_retention_error_gets_actionable_message(session_factory):
     assert "1000..5000" in msg
 
 
+def test_start_ledger_in_the_future_gets_its_own_message(session_factory):
+    # Current RPCs return the same "ledger range" error for a future START_LEDGER.
+    rpc = FakeRpc([], latest=5000)
+    rpc.fail_next.append(RetentionWindowError("x", 1000, 5000))
+    with pytest.raises(RetentionWindowError) as exc:
+        Indexer(cfg(start_ledger=9000), rpc, session_factory).poll_once()
+    msg = str(exc.value)
+    assert "START_LEDGER=9000 is newer than the latest ledger" in msg
+    assert "1000..5000" in msg
+    assert "older than" not in msg
+
+
 def test_retention_help_variants():
     err = RetentionWindowError("x", None, None)
     assert "reset-cursor" in retention_help(err, using_cursor=True, start=None)

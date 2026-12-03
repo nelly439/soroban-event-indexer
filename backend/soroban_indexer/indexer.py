@@ -92,6 +92,13 @@ def retention_help(err: RetentionWindowError, using_cursor: bool, start: int | N
             "range cannot be recovered from this node; use an RPC with longer retention if you "
             "need them."
         )
+    elif start is not None and err.latest_ledger is not None and start > err.latest_ledger:
+        what = f"START_LEDGER={start} is newer than the latest ledger the RPC node has seen"
+        fix = (
+            f"Set START_LEDGER to {err.latest_ledger} or earlier (check the network: a "
+            "testnet ledger number will not exist on futurenet or a local node), or unset "
+            "it to start at the latest ledger, then run `soroban-indexer reset-cursor`."
+        )
     else:
         what = f"START_LEDGER={start} is older than the oldest ledger the RPC node keeps"
         fix = (
