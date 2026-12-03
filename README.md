@@ -22,7 +22,13 @@ Stellar RPC ──getEvents──▶ indexer ──▶ SQLite / PostgreSQL ◀�
 
 ## Quick start (Docker)
 
+Every command below runs from the repository root (the folder with the
+`Makefile`). Running `make` from a parent folder fails with
+`No rule to make target`.
+
 ```sh
+git clone https://github.com/nelly439/soroban-event-indexer.git
+cd soroban-event-indexer
 cp .env.example .env          # optional: set CONTRACT_IDS, START_LEDGER, RPC_URL, ...
 docker compose up -d --build
 ```
@@ -58,7 +64,12 @@ backend/.venv/bin/soroban-indexer serve    # terminal 2: the API on :8000
 cd frontend && npm run dev                  # terminal 3: dashboard on :5173
 ```
 
-Or run everything against the fake RPC with one command: `make demo`.
+If port 8000 is already taken (for example by the Docker stack), `serve` exits
+with `address already in use`; set `API_PORT=8001` (and point the dashboard at it
+with `API_PROXY_TARGET=http://localhost:8001`) or stop the other process first.
+
+Or run everything against the fake RPC with one command: `make demo`. It
+refuses to start if ports 8900, 8000 or 5173 are busy.
 
 ## Using the API
 

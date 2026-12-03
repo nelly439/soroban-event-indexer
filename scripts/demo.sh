@@ -10,6 +10,19 @@ PY="$ROOT/backend/.venv/bin/python"
 [[ -x "$PY" ]] || { echo "backend venv missing: run 'make install' first" >&2; exit 1; }
 [[ -d "$ROOT/frontend/node_modules" ]] || { echo "frontend deps missing: run 'make install' first" >&2; exit 1; }
 
+# Fail fast if a port is taken: otherwise the API or dashboard dies quietly
+# (only visible in .demo-work/*.log) and curl answers from the other process.
+busy=()
+for port in 8900 8000 5173; do
+  if "$PY" -c 'import socket, sys; sys.exit(socket.socket().connect_ex(("127.0.0.1", int(sys.argv[1]))) != 0)' "$port"; then
+    busy+=("$port")
+  fi
+done
+if ((${#busy[@]})); then
+  echo "port(s) already in use: ${busy[*]}. Stop whatever uses them (e.g. 'make down') and retry." >&2
+  exit 1
+fi
+
 mkdir -p "$WORK"
 rm -f "$WORK"/demo.db*
 
