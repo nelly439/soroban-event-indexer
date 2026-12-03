@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to this project are documented here. The format is based
+on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
+aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Retry delays after RPC errors are jittered: each wait is random between half
+  and all of the current backoff.
+- `examples/demo-contract`: a small Soroban contract (soroban-sdk 29) that
+  emits `increment` and SEP-41-shaped `transfer` events, with tests and deploy
+  instructions. CI runs its format, lint and tests.
+- `make testnet-smoke` (needs network): indexes recent native-XLM events from
+  the public testnet and checks the API.
+- `docs/TESTNET_VERIFICATION.md`: a recorded run against the real testnet.
+- `make docs-check` also checks that every `make` target in the docs exists,
+  every API route is documented in `docs/api.md`, and every relative Markdown
+  link resolves.
+- `docs/AUDIT.md`: repository audit.
+
+### Fixed
+
+- The retention-window error from current Stellar RPC versions
+  (`startLedger must be within the ledger range: X - Y`) is recognised again,
+  so the actionable "How to fix" message is shown. A `START_LEDGER` in the
+  future gets its own message.
+- `make help` lists targets whose names contain digits (`e2e`).
+- `scripts/demo.sh` stops with an error when one of its ports is in use,
+  instead of printing the dashboard URL while a process has failed.
+
+### Documentation
+
+- README: clone and `cd` steps; note about port 8000 being in use.
+- `in_successful_contract_call` is `null` for events from current RPC versions.
+
+## [0.1.0] - 2026-10-29
+
+First version: polling indexer with an atomic cursor, SCVal decoder, SQLite
+and PostgreSQL storage, REST API, CLI, React dashboard, Docker setup,
+end-to-end tests against a fake RPC, and documentation.

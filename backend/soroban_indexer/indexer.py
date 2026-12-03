@@ -15,6 +15,7 @@ Correctness model
 from __future__ import annotations
 
 import logging
+import random
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -29,6 +30,20 @@ from .decoder import decode_or_marker, topic_key
 from .rpc import EventsPage, RawEvent, RetentionWindowError, RpcClient, RpcError
 
 log = logging.getLogger("soroban_indexer.indexer")
+
+#: Random source for retry jitter; tests replace it.
+_random: Callable[[], float] = random.random
+
+
+def jittered(delay: float, rand: Callable[[], float] | None = None) -> float:
+    """Return a random delay between ``delay / 2`` and ``delay`` ("equal jitter").
+
+    Several indexers that hit the same RPC error (an outage, a rate limit)
+    would otherwise retry in lockstep. Half the delay is kept so a retry is
+    never much sooner than the backoff asks for.
+    """
+    r = (rand or _random)()
+    return delay / 2 + delay / 2 * r
 
 
 def event_to_row(ev: RawEvent) -> dict[str, Any]:
@@ -208,6 +223,8 @@ class Indexer:
 
         Never raises: RPC errors and unexpected exceptions are logged and
         retried with exponential backoff capped at ``BACKOFF_MAX_SECONDS``.
+        Each retry waits a random time between half and all of the current
+        backoff (see :func:`jittered`).
         """
         stop = stop or threading.Event()
         backoff = self.config.backoff_initial_seconds
@@ -223,14 +240,14 @@ class Indexer:
             try:
                 result = self.poll_once(stop)
             except RetentionWindowError as err:
-                log.error("RPC retention window error: %s", err)
-                delay = backoff
+                delay = jittered(backoff)
+                log.error("RPC retention window error (retrying in %.1fs): %s", delay, err)
             except RpcError as err:
-                log.warning("RPC error, retrying in %.1fs: %s", backoff, err)
-                delay = backoff
+                delay = jittered(backoff)
+                log.warning("RPC error, retrying in %.1fs: %s", delay, err)
             except Exception:  # noqa: BLE001 - the loop must never die
-                log.exception("unexpected error in indexer loop, retrying in %.1fs", backoff)
-                delay = backoff
+                delay = jittered(backoff)
+                log.exception("unexpected error in indexer loop, retrying in %.1fs", delay)
             else:
                 if result.new_events or result.pages > 1:
                     log.info(

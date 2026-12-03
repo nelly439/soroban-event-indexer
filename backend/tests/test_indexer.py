@@ -6,8 +6,9 @@ from sqlalchemy import func, select
 from stellar_sdk import scval
 
 from soroban_indexer import db
+from soroban_indexer import indexer as indexer_mod
 from soroban_indexer.config import Config
-from soroban_indexer.indexer import Indexer, event_to_row, retention_help
+from soroban_indexer.indexer import Indexer, event_to_row, jittered, retention_help
 from soroban_indexer.rpc import RawEvent, RetentionWindowError, RpcError
 
 from .conftest import FakeRpc
@@ -278,8 +279,45 @@ def test_run_forever_resets_backoff_after_success(session_factory, monkeypatch):
         rpc,
         session_factory,
     )
+    monkeypatch.setattr(indexer_mod, "_random", lambda: 1.0)  # no jitter: full delay
     ix.run_forever(stop=RecordingEvent(), max_polls=2)
     assert waits == [1, 2, 7]
+
+
+def test_retry_delays_are_jittered_but_poll_interval_is_not(session_factory, monkeypatch):
+    rpc = FakeRpc([], latest=10)
+    rpc.fail_next = [RpcError("a"), RpcError("b")]
+    waits = []
+
+    class RecordingEvent(threading.Event):
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            return False
+
+    ix = Indexer(
+        cfg(
+            start_ledger=1,
+            backoff_initial_seconds=2,
+            backoff_max_seconds=8,
+            poll_interval_seconds=5,
+        ),
+        rpc,
+        session_factory,
+    )
+    monkeypatch.setattr(indexer_mod, "_random", lambda: 0.0)  # smallest jitter
+    ix.run_forever(stop=RecordingEvent(), max_polls=2)
+    assert waits == [1.0, 2.0, 5]  # half of 2 and 4, then the plain poll interval
+
+
+@pytest.mark.parametrize("r, expected", [(0.0, 5.0), (0.5, 7.5), (1.0, 10.0)])
+def test_jittered_stays_between_half_and_full_delay(r, expected):
+    assert jittered(10.0, rand=lambda: r) == expected
+
+
+def test_jittered_uses_real_randomness_by_default():
+    values = {jittered(10.0) for _ in range(50)}
+    assert len(values) > 1
+    assert all(5.0 <= v <= 10.0 for v in values)
 
 
 def test_poll_once_stops_between_pages_when_asked(session_factory):

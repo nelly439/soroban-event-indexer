@@ -20,6 +20,8 @@ The service is two processes sharing one database:
   marker (see [decoding.md](decoding.md)).
 * **Survives RPC outages.** Network errors, HTTP errors and rate limits (HTTP
   429) are retried with exponential backoff up to `BACKOFF_MAX_SECONDS`.
+  Each wait is randomised between half and all of the current backoff, so
+  several indexers hitting the same outage do not retry in lockstep.
 * **Graceful shutdown.** `SIGINT`/`SIGTERM` stop the loop after the current
   page; Docker's default 10 s stop timeout is plenty.
 
