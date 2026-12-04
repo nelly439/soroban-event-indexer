@@ -103,7 +103,12 @@ that ledger is still inside the RPC retention window).
 
 ## Monitoring
 
-* `GET /health` — API and database reachable.
+* `GET /health` — API and database reachable, plus `indexer.last_poll_age_seconds`.
+  Pass `?max_poll_age_seconds=N` to make the endpoint itself return
+  `503 indexer_stale` when the indexer is behind, so a plain HTTP check can
+  page you.
+* `GET /metrics` — Prometheus metrics: event counters, per-type breakdown,
+  indexer lag and last-seen ledger. Scrape it directly; no exporter needed.
 * `GET /stats` → `indexer.last_poll_at` — should advance every
   `POLL_INTERVAL_SECONDS`; alert if it is older than a few minutes.
 * `indexer.last_seen_ledger - max_ledger` is not a reliable lag measure when

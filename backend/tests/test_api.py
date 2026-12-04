@@ -1,8 +1,12 @@
+import re
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from stellar_sdk import scval
 
+from soroban_indexer import api as api_mod
 from soroban_indexer import db
 from soroban_indexer.api import create_app
 from soroban_indexer.config import Config
@@ -41,7 +45,98 @@ def ids_of(resp):
 def test_health(client):
     r = client.get("/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "database": "ok", "version": "0.1.0"}
+    assert r.json() == {
+        "status": "ok",
+        "database": "ok",
+        "version": "0.1.0",
+        "indexer": {"last_poll_at": None, "last_poll_age_seconds": None, "last_seen_ledger": 110},
+    }
+
+
+def set_last_poll(session_factory, when: str) -> None:
+    with session_factory() as s:
+        db.set_state(s, db.STATE_LAST_POLL, when)
+        s.commit()
+
+
+NOW = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def frozen_now(monkeypatch):
+    monkeypatch.setattr(api_mod, "_now", lambda: NOW)
+
+
+def test_health_reports_poll_age(client, session_factory, frozen_now):
+    set_last_poll(session_factory, (NOW - timedelta(seconds=42.5)).isoformat())
+    body = client.get("/health").json()
+    assert body["indexer"]["last_poll_age_seconds"] == 42.5
+
+
+@pytest.mark.parametrize("age, expected", [(10, 200), (61, 503)])
+def test_health_max_poll_age(client, session_factory, frozen_now, age, expected):
+    set_last_poll(session_factory, (NOW - timedelta(seconds=age)).isoformat())
+    r = client.get("/health", params={"max_poll_age_seconds": 60})
+    assert r.status_code == expected
+    if expected == 503:
+        assert r.json()["error"]["code"] == "indexer_stale"
+        assert "61" in r.json()["error"]["message"]
+
+
+def test_health_max_poll_age_when_never_polled(client):
+    r = client.get("/health", params={"max_poll_age_seconds": 60})
+    assert r.status_code == 503
+    assert r.json()["error"]["code"] == "indexer_stale"
+
+
+def test_health_ignores_unparseable_poll_time(client, session_factory):
+    set_last_poll(session_factory, "not-a-date")
+    assert client.get("/health").json()["indexer"]["last_poll_age_seconds"] is None
+
+
+# Prometheus text format 0.0.4: metric{labels} value
+SAMPLE_RE = re.compile(
+    r'^[a-zA-Z_:][a-zA-Z0-9_:]*(\{[a-z_]+="[^"\\]*"(,[a-z_]+="[^"\\]*")*\})? -?[0-9.e+-]+$'
+)
+
+
+def parse_metrics(text: str) -> dict[str, float]:
+    samples = {}
+    for line in text.splitlines():
+        if line.startswith("#"):
+            assert re.match(r"^# (HELP|TYPE) [a-z_]+ .+$", line), line
+            continue
+        assert SAMPLE_RE.match(line), line
+        name, value = line.rsplit(" ", 1)
+        samples[name] = float(value)
+    return samples
+
+
+def test_metrics(client, session_factory, frozen_now):
+    set_last_poll(session_factory, (NOW - timedelta(seconds=5)).isoformat())
+    r = client.get("/metrics")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/plain; version=0.0.4")
+    m = parse_metrics(r.text)
+    assert m['soroban_indexer_info{version="0.1.0"}'] == 1
+    assert m["soroban_indexer_events"] == len(SEED)
+    assert m["soroban_indexer_undecodable_events"] == 1
+    assert m["soroban_indexer_contracts"] == 2
+    assert m['soroban_indexer_events_by_type{type="contract"}'] == 5
+    assert m['soroban_indexer_events_by_type{type="system"}'] == 1
+    assert m["soroban_indexer_max_indexed_ledger"] == 104
+    assert m["soroban_indexer_rpc_latest_ledger"] == 110
+    assert m["soroban_indexer_last_poll_timestamp_seconds"] == NOW.timestamp() - 5
+    assert m["soroban_indexer_last_poll_age_seconds"] == 5
+    assert "# TYPE soroban_indexer_events gauge" in r.text
+
+
+def test_metrics_empty_db_omits_unknown_values(engine):
+    with TestClient(create_app(Config(), engine=engine)) as c:
+        m = parse_metrics(c.get("/metrics").text)
+    assert m["soroban_indexer_events"] == 0
+    assert "soroban_indexer_max_indexed_ledger" not in m
+    assert "soroban_indexer_last_poll_age_seconds" not in m
 
 
 def test_health_reports_db_failure(engine):
@@ -327,17 +422,38 @@ def test_cors_header(client):
 
 def test_openapi_lists_all_routes(client):
     paths = client.get("/openapi.json").json()["paths"]
-    assert set(paths) == {"/health", "/events", "/events/{event_id}", "/contracts", "/stats"}
+    assert set(paths) == {
+        "/health",
+        "/events",
+        "/events/{event_id}",
+        "/contracts",
+        "/stats",
+        "/metrics",
+    }
     assert client.get("/docs").status_code == 200
 
 
 def test_session_is_not_a_query_parameter(client):
     # Regression guard for the `from __future__ import annotations` pitfall.
     params = client.get("/openapi.json").json()["paths"]["/health"]["get"].get("parameters", [])
-    assert params == []
+    assert [p["name"] for p in params] == ["max_poll_age_seconds"]
 
 
 def test_create_app_from_config_url(tmp_path):
     app = create_app(Config(database_url=f"sqlite:///{tmp_path / 'x.db'}"))
     with TestClient(app) as c:
         assert c.get("/health").status_code == 200
+
+
+def test_render_metrics_keeps_large_numbers_exact():
+    stats = {
+        "total_events": 123_456_789,
+        "undecodable_events": 0,
+        "contracts": 1,
+        "events_by_type": {'we"ird\\': 2},
+        "max_ledger": 60_555_501,
+    }
+    text = api_mod.render_metrics(stats, {})
+    assert "soroban_indexer_events 123456789\n" in text
+    assert "soroban_indexer_max_indexed_ledger 60555501\n" in text
+    assert 'soroban_indexer_events_by_type{type="we\\"ird\\\\"} 2' in text

@@ -8,6 +8,11 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `GET /metrics`: Prometheus text-format gauges for event counters, per-type
+  breakdown, indexer lag and last-seen ledger. Unknown values are omitted.
+- `GET /health` now reports `indexer.last_poll_at`, `last_poll_age_seconds`
+  and `last_seen_ledger`; pass `max_poll_age_seconds` to get `503
+  indexer_stale` when the indexer falls behind.
 - Cursor pagination for `GET /events`: every response has `next_cursor`; pass
   it back as `cursor` to continue. Stable when new events arrive and fast on
   deep pages. `with_total=false` skips the `COUNT(*)`. Offset paging still

@@ -9,13 +9,14 @@ dependency for a query parameter.
 import base64
 import binascii
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
@@ -28,6 +29,9 @@ from .config import Config, load_config
 log = logging.getLogger("soroban_indexer.api")
 
 MAX_LIMIT = 500
+
+#: Clock used for poll-age calculations; tests replace it.
+_now: Callable[[], datetime] = lambda: datetime.now(UTC)  # noqa: E731
 
 
 # --- response models -----------------------------------------------------------
@@ -47,12 +51,23 @@ class ErrorResponse(BaseModel):
     error: ErrorBody
 
 
+class HealthIndexer(BaseModel):
+    """How recently the indexer process completed a poll."""
+
+    last_poll_at: str | None
+    last_poll_age_seconds: float | None = Field(
+        description="Seconds since the last successful poll; null if never polled."
+    )
+    last_seen_ledger: int | None = Field(description="Latest ledger reported by RPC.")
+
+
 class HealthOut(BaseModel):
     """Liveness / readiness result."""
 
     status: Literal["ok"]
     database: Literal["ok"]
     version: str
+    indexer: HealthIndexer
 
 
 class EventOut(BaseModel):
@@ -120,6 +135,98 @@ class StatsOut(BaseModel):
     undecodable_events: int
     events_by_type: dict[str, int]
     indexer: IndexerStatus
+
+
+# --- indexer progress / metrics -------------------------------------------------
+
+
+def _parse_time(raw: str | None) -> datetime | None:
+    """Parse an ISO timestamp written by the indexer; ``None`` if absent or bad."""
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _state_int(state: dict[str, str], key: str) -> int | None:
+    raw = state.get(key)
+    return int(raw) if raw else None
+
+
+def _indexer_health(state: dict[str, str]) -> HealthIndexer:
+    last_poll = _parse_time(state.get(db.STATE_LAST_POLL))
+    age = (_now() - last_poll).total_seconds() if last_poll else None
+    return HealthIndexer(
+        last_poll_at=state.get(db.STATE_LAST_POLL),
+        last_poll_age_seconds=age,
+        last_seen_ledger=_state_int(state, db.STATE_LAST_LEDGER),
+    )
+
+
+def _prom_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _prom_number(value: float) -> str:
+    """Exact sample value: integers without exponent, other floats via repr."""
+    return str(int(value)) if float(value).is_integer() else repr(float(value))
+
+
+def render_metrics(stats: dict[str, Any], state: dict[str, str]) -> str:
+    """Render Prometheus text format (0.0.4). Unknown values are omitted."""
+    health = _indexer_health(state)
+    last_poll = _parse_time(state.get(db.STATE_LAST_POLL))
+    gauges: list[tuple[str, str, list[tuple[str, float | None]]]] = [
+        ("info", "Build information.", [(f'{{version="{__version__}"}}', 1)]),
+        ("events", "Events stored in the database.", [("", stats["total_events"])]),
+        (
+            "undecodable_events",
+            "Stored events whose topics or value failed to decode.",
+            [("", stats["undecodable_events"])],
+        ),
+        ("contracts", "Distinct contracts with stored events.", [("", stats["contracts"])]),
+        (
+            "events_by_type",
+            "Stored events by event type.",
+            [
+                (f'{{type="{_prom_escape(t)}"}}', n)
+                for t, n in sorted(stats["events_by_type"].items())
+            ],
+        ),
+        (
+            "max_indexed_ledger",
+            "Highest ledger among stored events.",
+            [("", stats["max_ledger"])],
+        ),
+        (
+            "rpc_latest_ledger",
+            "Latest ledger the RPC reported at the last poll.",
+            [("", health.last_seen_ledger)],
+        ),
+        (
+            "last_poll_timestamp_seconds",
+            "Unix time of the last successful poll.",
+            [("", last_poll.timestamp() if last_poll else None)],
+        ),
+        (
+            "last_poll_age_seconds",
+            "Seconds since the last successful poll (indexer lag).",
+            [("", health.last_poll_age_seconds)],
+        ),
+    ]
+    lines = []
+    for name, help_text, samples in gauges:
+        full = f"soroban_indexer_{name}"
+        lines += [f"# HELP {full} {help_text}", f"# TYPE {full} gauge"]
+        lines += [
+            f"{full}{labels} {_prom_number(value)}"
+            for labels, value in samples
+            if value is not None
+        ]
+    return "\n".join(lines) + "\n"
 
 
 # --- cursors -------------------------------------------------------------------
@@ -241,13 +348,48 @@ def create_app(config: Config | None = None, engine: Engine | None = None) -> Fa
     SessionDep = Annotated[Session, Depends(get_session)]  # noqa: N806
 
     @app.get("/health", response_model=HealthOut, responses={503: {"model": ErrorResponse}})
-    def health(session: SessionDep) -> HealthOut:
-        """Return ``ok`` if the API is up and the database answers a query."""
+    def health(
+        session: SessionDep,
+        max_poll_age_seconds: Annotated[
+            float | None,
+            Query(
+                gt=0,
+                description=(
+                    "If set, return 503 `indexer_stale` when the indexer has not completed "
+                    "a poll for longer than this (or never has)."
+                ),
+            ),
+        ] = None,
+    ) -> HealthOut:
+        """Return ``ok`` if the API is up and the database answers a query.
+
+        Also reports how long ago the indexer last completed a poll.
+        """
         try:
             session.execute(text("SELECT 1"))
+            state = db.get_all_state(session)
         except Exception as exc:  # noqa: BLE001
             raise ApiError(503, "unavailable", f"database unavailable: {exc}") from exc
-        return HealthOut(status="ok", database="ok", version=__version__)
+        indexer = _indexer_health(state)
+        age = indexer.last_poll_age_seconds
+        if max_poll_age_seconds is not None and (age is None or age > max_poll_age_seconds):
+            seen = "never" if age is None else f"{age:.0f}s ago"
+            raise ApiError(
+                503,
+                "indexer_stale",
+                f"indexer last completed a poll {seen} (limit {max_poll_age_seconds:g}s)",
+            )
+        return HealthOut(status="ok", database="ok", version=__version__, indexer=indexer)
+
+    @app.get(
+        "/metrics",
+        response_class=PlainTextResponse,
+        responses={200: {"content": {"text/plain": {}}, "description": "Prometheus text"}},
+    )
+    def metrics(session: SessionDep) -> PlainTextResponse:
+        """Prometheus metrics: event counters and indexer progress (all gauges)."""
+        body = render_metrics(db.event_stats(session), db.get_all_state(session))
+        return PlainTextResponse(body, media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get(
         "/events",
@@ -358,17 +500,12 @@ def create_app(config: Config | None = None, engine: Engine | None = None) -> Fa
     def stats(session: SessionDep) -> StatsOut:
         """Return global counters and the indexer's progress."""
         state = db.get_all_state(session)
-
-        def _int(key: str) -> int | None:
-            raw = state.get(key)
-            return int(raw) if raw else None
-
         return StatsOut(
             **db.event_stats(session),
             indexer=IndexerStatus(
                 cursor=state.get(db.STATE_CURSOR),
-                start_ledger=_int(db.STATE_START_LEDGER),
-                last_seen_ledger=_int(db.STATE_LAST_LEDGER),
+                start_ledger=_state_int(state, db.STATE_START_LEDGER),
+                last_seen_ledger=_state_int(state, db.STATE_LAST_LEDGER),
                 last_poll_at=state.get(db.STATE_LAST_POLL),
             ),
         )

@@ -23,14 +23,39 @@ Every non-2xx response uses the same envelope:
 | 422 | `validation_error` | Parameter has the wrong type or is out of range; `details` lists each problem. |
 | 500 | `internal_error` | Unexpected server error (details are logged, not returned). |
 | 503 | `unavailable` | `/health` could not reach the database. |
+| 503 | `indexer_stale` | `/health` was asked to enforce `max_poll_age_seconds` and the indexer is too far behind. |
 
 ## Endpoints
 
 ### `GET /health`
 
-`200 {"status": "ok", "database": "ok", "version": "0.1.0"}` when the API and
-the database are up; `503` otherwise. Suitable for load balancer and container
-health checks.
+`200` when the API and the database are up; `503` otherwise. Suitable for load
+balancer and container health checks. It also reports how recently the indexer
+completed a poll:
+
+```json
+{
+  "status": "ok",
+  "database": "ok",
+  "version": "0.1.0",
+  "indexer": {
+    "last_poll_at": "2026-12-03T12:00:00+00:00",
+    "last_poll_age_seconds": 12.5,
+    "last_seen_ledger": 1049
+  }
+}
+```
+
+`last_poll_age_seconds` (and `last_poll_at`) are `null` when the indexer has
+never polled, and `last_seen_ledger` is `null` until the first poll.
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `max_poll_age_seconds` | number > 0 | If set, return `503 indexer_stale` when the indexer has not completed a poll for longer than this (or never has). Omit it to report the age without failing. |
+
+```sh
+curl 'http://localhost:8000/health?max_poll_age_seconds=120'
+```
 
 ### `GET /events`
 
@@ -141,3 +166,24 @@ poll:
 
 If `last_poll_at` stops advancing, the indexer process is down or stuck; check
 its logs.
+
+### `GET /metrics`
+
+Prometheus text format (`text/plain; version=0.0.4`), all gauges, no labels
+except where noted. Unknown values are omitted rather than reported as `0`:
+
+| Metric | Meaning |
+| --- | --- |
+| `soroban_indexer_info{version="…"}` | Always `1`; carries the build version. |
+| `soroban_indexer_events` | Events stored in the database. |
+| `soroban_indexer_undecodable_events` | Stored events that failed to decode. |
+| `soroban_indexer_contracts` | Distinct contracts with stored events. |
+| `soroban_indexer_events_by_type{type="…"}` | Event count per type (`contract`, `system`, `diagnostic`). |
+| `soroban_indexer_max_indexed_ledger` | Highest ledger among stored events. |
+| `soroban_indexer_rpc_latest_ledger` | Latest ledger the RPC reported at the last poll. |
+| `soroban_indexer_last_poll_timestamp_seconds` | Unix time of the last successful poll. |
+| `soroban_indexer_last_poll_age_seconds` | Seconds since the last successful poll (indexer lag). |
+
+```sh
+curl http://localhost:8000/metrics
+```
