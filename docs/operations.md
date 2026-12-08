@@ -36,6 +36,9 @@ The service is two processes sharing one database:
 * **Graceful shutdown.** `SIGINT`/`SIGTERM` stop the loop after the current
   page and release the writer lock, so a restart needs no wait; Docker's
   default 10 s stop timeout is plenty.
+* **Scanned ledgers are recorded.** Each page commits its covered ledger span
+  (see [Backfilling and auditing](#backfilling-and-auditing)), so you can prove
+  completeness with `audit` and repair holes with `backfill`.
 
 ## The retention window
 
@@ -67,19 +70,54 @@ START_LEDGER=999999999 is newer than the latest ledger the RPC node has seen; ..
 How to fix: Set START_LEDGER to 6055422 or earlier (check the network: ...
 ```
 
+## Backfilling and auditing
+
+The indexer records every ledger span it scans in the `ledger_coverage` table.
+Unlike a run of event ledger numbers, this can tell "no events here" apart from
+"never looked here". Use it to fill or find holes:
+
+```bash
+# Re-scan an explicit range (idempotent; does not move the live cursor)
+soroban-indexer backfill --from 5934462 --to 5940000
+
+# Report gaps between the stored start ledger and the node head
+soroban-indexer audit
+soroban-indexer audit --from 5934462 --to 5950000   # explicit range
+```
+
+`backfill` takes the writer lock (so it cannot interleave with the live
+indexer; `--force` overrides), inserts any missing events, and then marks the
+range as covered. It never changes the cursor or `last_seen_ledger`. If `--to`
+is newer than the node head, it covers up to the head and prints
+`"complete": false`.
+
+`audit` is read-only and prints JSON: `gaps` are ranges inside RPC retention
+that you can fix with `backfill`; `unrecoverable` is the part older than
+`oldest_retained` that this node can no longer serve. It exits `0` when there
+are no gaps and `1` when there are, so it can be used as a health check.
+
+Coverage tracking starts with the version that introduced it: on an older
+database the first run assumes everything up to the current cursor was covered.
+Run `backfill` for older ranges if you need to prove them.
+
 ## CLI
 
 ```text
 soroban-indexer index [--once] [--force]
                                  run the indexer (--once: one poll, print JSON summary;
                                  --force: take the writer lock even if another indexer holds it)
+soroban-indexer backfill --from L --to L [--force]
+                                 re-index a ledger range (idempotent; keeps the cursor)
+soroban-indexer audit [--from L] [--to L]
+                                 print scanned-ledger gaps as JSON; exit 1 if any
 soroban-indexer serve            run the REST API
 soroban-indexer init-db          create tables (both commands do this automatically)
 soroban-indexer reset-cursor     forget the cursor/start ledger; keeps events
 soroban-indexer status           print counters and indexer state as JSON
 ```
 
-Exit codes: `0` success, `1` RPC failure during `index --once`, `2` invalid configuration.
+Exit codes: `0` success, `1` RPC failure during `index --once`, a blocked
+`backfill`, or `audit` gaps, `2` invalid configuration or a bad backfill range.
 
 ## SQLite or PostgreSQL
 

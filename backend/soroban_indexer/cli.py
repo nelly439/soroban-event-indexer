@@ -3,6 +3,8 @@
 Commands:
 
 * ``index``         run the polling indexer (``--once`` for a single poll)
+* ``backfill``      re-index an explicit ledger range without moving the cursor
+* ``audit``         report scanned-ledger gaps (and anything past RPC retention)
 * ``serve``         run the REST API with uvicorn
 * ``init-db``       create tables and exit
 * ``reset-cursor``  forget the stored cursor / start ledger
@@ -81,6 +83,54 @@ def cmd_index(config: Config, once: bool, force: bool = False) -> int:
     return 0
 
 
+def cmd_backfill(config: Config, from_ledger: int, to_ledger: int, force: bool) -> int:
+    """Re-index an explicit ledger range without touching the live cursor."""
+    if from_ledger < 1 or to_ledger < from_ledger:
+        print("backfill needs 1 <= --from <= --to", file=sys.stderr)
+        return 2
+    engine = db.make_engine(config.database_url)
+    db.init_db(engine)
+    with RpcClient(
+        config.rpc_url, timeout=config.rpc_timeout_seconds, max_rps=config.rpc_max_rps
+    ) as rpc:
+        indexer = Indexer(config, rpc, db.make_session_factory(engine))
+        try:
+            result = indexer.backfill(from_ledger, to_ledger, force=force)
+        except (WriterLockError, RpcError) as err:
+            log.error("backfill failed: %s", err)
+            return 1
+    print(
+        json.dumps(
+            {
+                "from_ledger": result.from_ledger,
+                "to_ledger": result.to_ledger,
+                "coverage_to": result.coverage_to,
+                "new_events": result.new_events,
+                "pages": result.pages,
+                "complete": result.complete,
+            }
+        )
+    )
+    return 0
+
+
+def cmd_audit(config: Config, from_ledger: int | None, to_ledger: int | None) -> int:
+    """Print scanned-ledger gaps as JSON. Exits 1 when actionable gaps exist."""
+    engine = db.make_engine(config.database_url)
+    db.init_db(engine)
+    with RpcClient(
+        config.rpc_url, timeout=config.rpc_timeout_seconds, max_rps=config.rpc_max_rps
+    ) as rpc:
+        indexer = Indexer(config, rpc, db.make_session_factory(engine))
+        try:
+            result = indexer.audit(from_ledger, to_ledger)
+        except RpcError as err:
+            log.error("audit failed: %s", err)
+            return 1
+    print(json.dumps(result.to_dict(), indent=2))
+    return 0 if result.ok else 1
+
+
 def cmd_serve(config: Config) -> int:
     """Serve the API on ``API_HOST:API_PORT``."""
     import uvicorn
@@ -144,6 +194,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="start even if another indexer holds the single-writer lock (unsafe)",
     )
+    p_backfill = sub.add_parser(
+        "backfill", help="re-index an explicit ledger range without moving the cursor"
+    )
+    p_backfill.add_argument("--from", dest="from_ledger", type=int, required=True)
+    p_backfill.add_argument("--to", dest="to_ledger", type=int, required=True)
+    p_backfill.add_argument(
+        "--force",
+        action="store_true",
+        help="take the writer lock even if another indexer holds it (unsafe)",
+    )
+    p_audit = sub.add_parser("audit", help="report scanned-ledger gaps as JSON")
+    p_audit.add_argument("--from", dest="from_ledger", type=int, default=None)
+    p_audit.add_argument("--to", dest="to_ledger", type=int, default=None)
     sub.add_parser("serve", help="run the REST API")
     sub.add_parser("init-db", help="create database tables")
     sub.add_parser("reset-cursor", help="forget the stored cursor and start ledger")
@@ -162,6 +225,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     setup_logging(config.log_level)
     if args.command == "index":
         return cmd_index(config, once=args.once, force=args.force)
+    if args.command == "backfill":
+        return cmd_backfill(config, args.from_ledger, args.to_ledger, args.force)
+    if args.command == "audit":
+        return cmd_audit(config, args.from_ledger, args.to_ledger)
     if args.command == "serve":
         return cmd_serve(config)
     if args.command == "init-db":

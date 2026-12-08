@@ -18,6 +18,9 @@ Stellar RPC ──getEvents──▶ indexer ──▶ SQLite / PostgreSQL ◀�
 * **Resilient**: RPC errors and rate limits back off exponentially, undecodable
   values are stored with a marker instead of crashing, and retention-window
   problems produce instructions you can act on.
+* **Provable completeness**: scanned ledger ranges are recorded, so
+  `soroban-indexer audit` can find holes and `soroban-indexer backfill` can fill
+  an explicit range without disturbing the live cursor.
 * **Zero-config start**: defaults to SQLite and the public testnet RPC.
 
 ## Quick start (Docker)

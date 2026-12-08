@@ -53,6 +53,11 @@ soroban-indexer reset-cursor          # keeps indexed events
 START_LEDGER=123456 soroban-indexer index
 ```
 
+To fill a specific range without disturbing the live cursor, use
+`soroban-indexer backfill --from 123456 --to 130000` instead (see
+[operations.md](operations.md#backfilling-and-auditing)). `soroban-indexer
+audit` reports any ledgers that were never scanned.
+
 ## Frontend
 
 The dashboard is a static app. It calls the API at `/api` by default; nginx (in

@@ -54,6 +54,21 @@ def jittered(delay: float, rand: Callable[[], float] | None = None) -> float:
     return delay / 2 + delay / 2 * r
 
 
+def ledger_from_cursor(cursor: str) -> int | None:
+    """Best-effort ledger number encoded in a Stellar RPC paging token (TOID).
+
+    Returns ``None`` for an unrecognised format. Used only to seed coverage
+    tracking on databases that predate it; correctness never depends on it.
+    """
+    head = cursor.split("-", 1)[0]
+    try:
+        toid = int(head)
+    except ValueError:
+        return None
+    ledger = toid >> 32
+    return ledger if ledger > 0 else None
+
+
 class WriterLockError(Exception):
     """Another indexer holds the writer lock, or this one lost it."""
 
@@ -100,6 +115,54 @@ class PollResult:
     pages: int
     cursor: str | None
     latest_ledger: int | None
+
+
+@dataclass
+class BackfillResult:
+    """Outcome of an :meth:`Indexer.backfill` run."""
+
+    from_ledger: int
+    to_ledger: int
+    #: Last ledger proven fully scanned (``None`` if nothing was covered).
+    coverage_to: int | None
+    new_events: int
+    pages: int
+
+    @property
+    def complete(self) -> bool:
+        """True if the whole requested range was scanned (not just to the node head)."""
+        return self.coverage_to is not None and self.coverage_to >= self.to_ledger
+
+
+@dataclass
+class AuditResult:
+    """Outcome of an :meth:`Indexer.audit` call."""
+
+    from_ledger: int
+    to_ledger: int
+    latest_ledger: int
+    oldest_retained: int | None
+    coverage: list[tuple[int, int]]
+    gaps: list[tuple[int, int]]
+    unrecoverable: list[tuple[int, int]]
+
+    @property
+    def ok(self) -> bool:
+        """True if every ledger in the audited range was scanned."""
+        return not self.gaps
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialise for the CLI (JSON-friendly lists, not tuples)."""
+        return {
+            "from_ledger": self.from_ledger,
+            "to_ledger": self.to_ledger,
+            "latest_ledger": self.latest_ledger,
+            "oldest_retained": self.oldest_retained,
+            "coverage": [list(r) for r in self.coverage],
+            "gaps": [list(r) for r in self.gaps],
+            "unrecoverable": [list(r) for r in self.unrecoverable],
+            "ok": self.ok,
+        }
 
 
 def retention_help(err: RetentionWindowError, using_cursor: bool, start: int | None) -> str:
@@ -193,11 +256,11 @@ class Indexer:
         with self.session_factory() as session:
             db.release_writer_lock(session, self.owner)
 
-    def _ensure_locked(self) -> bool:
+    def _ensure_locked(self, force: bool = False) -> bool:
         """Acquire the lock if we do not hold it. Returns True if acquired here."""
         if self._locked:
             return False
-        self.acquire_writer(force=False)
+        self.acquire_writer(force=force)
         return True
 
     # -- position -------------------------------------------------------------
@@ -220,19 +283,67 @@ class Indexer:
         session.commit()
         return None, start
 
+    # -- coverage -------------------------------------------------------------
+
+    def _coverage_start(
+        self, session: Session, start: int | None, cursor: str | None
+    ) -> int | None:
+        """First ledger this poll can claim to scan.
+
+        With a stored cursor but no coverage (a database from before coverage
+        tracking) the cursor's ledger is used: claiming from ``START_LEDGER``
+        would falsely assert completeness for history that was never verified.
+        """
+        if start is not None:
+            return start
+        end = db.coverage_end(session)
+        if end is not None:
+            return end + 1
+        if cursor is not None:
+            return ledger_from_cursor(cursor)
+        stored = db.get_state(session, db.STATE_START_LEDGER)
+        return int(stored) if stored else None
+
+    def _coverage_hi(self, page: EventsPage) -> int | None:
+        """Highest ledger this page proves fully scanned, if any.
+
+        A short page means the node returned everything up to its head, so the
+        whole span through ``latestLedger`` was scanned. A full page may be cut
+        mid-ledger, so only the ledgers before the last returned event are safe.
+        """
+        short = len(page.events) < self.config.page_limit
+        if short:
+            candidates = [page.latest_ledger] if page.latest_ledger is not None else []
+            if page.events:
+                candidates.append(page.events[-1].ledger)
+            return max(candidates) if candidates else None
+        if page.events:
+            return page.events[-1].ledger - 1
+        return None
+
     # -- one poll ---------------------------------------------------------------
 
-    def _store_page(self, session: Session, page: EventsPage) -> int:
-        """Insert a page and advance the cursor atomically. Returns rows inserted."""
+    def _store_page(
+        self, session: Session, page: EventsPage, coverage_floor: int | None
+    ) -> tuple[int, int | None]:
+        """Insert a page, advance the cursor and record coverage atomically.
+
+        Returns ``(rows_inserted, next_coverage_floor)``.
+        """
         rows = [event_to_row(e) for e in page.events]
         inserted = db.insert_events_ignore_duplicates(session, rows)
+        if coverage_floor is not None:
+            hi = self._coverage_hi(page)
+            if hi is not None and hi >= coverage_floor:
+                db.record_coverage(session, coverage_floor, hi)
+                coverage_floor = hi + 1
         if page.cursor:
             db.set_state(session, db.STATE_CURSOR, page.cursor)
         if page.latest_ledger is not None:
             db.set_state(session, db.STATE_LAST_LEDGER, str(page.latest_ledger))
         db.set_state(session, db.STATE_LAST_POLL, datetime.now(UTC).isoformat())
         session.commit()
-        return inserted
+        return inserted, coverage_floor
 
     def poll_once(self, stop: threading.Event | None = None) -> PollResult:
         """Fetch pages until a short page is returned, storing each one.
@@ -251,6 +362,7 @@ class Indexer:
         try:
             with self.session_factory() as session:
                 cursor, start = self._resolve_position(session)
+                coverage_floor = self._coverage_start(session, start, cursor)
                 while True:
                     if not self._renew_writer(session):
                         raise WriterLockError(
@@ -268,7 +380,8 @@ class Indexer:
                         err.args = (retention_help(err, cursor is not None, start),)
                         raise
                     pages += 1
-                    new_events += self._store_page(session, page)
+                    inserted, coverage_floor = self._store_page(session, page, coverage_floor)
+                    new_events += inserted
                     latest = page.latest_ledger if page.latest_ledger is not None else latest
                     short = len(page.events) < self.config.page_limit
                     stalled = page.cursor is None or page.cursor == cursor
@@ -280,6 +393,180 @@ class Indexer:
             if acquired_here:
                 self.release_writer()
         return PollResult(new_events=new_events, pages=pages, cursor=cursor, latest_ledger=latest)
+
+    # -- maintenance ------------------------------------------------------------
+
+    def backfill(self, from_ledger: int, to_ledger: int, *, force: bool = False) -> BackfillResult:
+        """Re-scan an explicit ledger range without moving the live cursor.
+
+        Events are inserted idempotently and the range is recorded as covered.
+        The single-writer lock is held for the whole run so a backfill cannot
+        interleave with the live indexer. Raises :class:`WriterLockError` if
+        another writer holds the lock, or :class:`~soroban_indexer.rpc.RpcError`
+        on RPC failure (already-inserted pages are kept).
+        """
+        if from_ledger < 1:
+            raise ValueError("from_ledger must be >= 1")
+        if to_ledger < from_ledger:
+            raise ValueError("to_ledger must be >= from_ledger")
+
+        acquired_here = self._ensure_locked(force=force)
+        new_events = 0
+        pages = 0
+        cursor: str | None = None
+        start: int | None = from_ledger
+        latest: int | None = None
+        last_event_ledger: int | None = None
+        saw_beyond = False
+        try:
+            with self.session_factory() as session:
+                while True:
+                    if not self._renew_writer(session):
+                        raise WriterLockError("lost the writer lock during backfill")
+                    try:
+                        page = self.rpc.get_events(
+                            start_ledger=start,
+                            cursor=cursor,
+                            limit=self.config.page_limit,
+                            contract_ids=self.config.contract_ids,
+                        )
+                    except RetentionWindowError as err:
+                        if err.latest_ledger is not None and from_ledger > err.latest_ledger:
+                            msg = (
+                                f"backfill --from {from_ledger} is newer than the node's "
+                                f"latest ledger {err.latest_ledger}"
+                            )
+                        else:
+                            window = (
+                                f"{err.oldest_ledger}..{err.latest_ledger}"
+                                if err.oldest_ledger is not None
+                                else "an unknown range"
+                            )
+                            msg = (
+                                f"backfill --from {from_ledger} is outside the node's "
+                                f"retention window ({window}); choose --from inside it"
+                            )
+                        err.args = (msg,)
+                        raise
+                    pages += 1
+                    if page.latest_ledger is not None:
+                        latest = page.latest_ledger
+                    if page.events:
+                        last_event_ledger = page.events[-1].ledger
+                        if page.events[-1].ledger > to_ledger:
+                            saw_beyond = True
+                    rows = [
+                        event_to_row(e) for e in page.events if from_ledger <= e.ledger <= to_ledger
+                    ]
+                    new_events += db.insert_events_ignore_duplicates(session, rows)
+                    session.commit()
+                    short = len(page.events) < self.config.page_limit
+                    stalled = page.cursor is None or page.cursor == cursor
+                    if saw_beyond or short or stalled:
+                        break
+                    cursor = page.cursor
+                    start = None
+
+                coverage_to: int | None
+                if saw_beyond:
+                    coverage_to = to_ledger
+                elif latest is not None:
+                    coverage_to = min(to_ledger, latest)
+                elif last_event_ledger is not None:
+                    coverage_to = min(to_ledger, last_event_ledger)
+                else:
+                    coverage_to = None
+                if coverage_to is not None and coverage_to >= from_ledger:
+                    db.record_coverage(session, from_ledger, coverage_to)
+                    session.commit()
+                else:
+                    coverage_to = None
+        finally:
+            if acquired_here:
+                self.release_writer()
+
+        log.info(
+            "backfill %s..%s: inserted %d event(s) over %d page(s); covered through %s",
+            from_ledger,
+            to_ledger,
+            new_events,
+            pages,
+            coverage_to,
+        )
+        return BackfillResult(
+            from_ledger=from_ledger,
+            to_ledger=to_ledger,
+            coverage_to=coverage_to,
+            new_events=new_events,
+            pages=pages,
+        )
+
+    def audit(self, from_ledger: int | None = None, to_ledger: int | None = None) -> AuditResult:
+        """Report scanned-ledger gaps between ``from_ledger`` and ``to_ledger``.
+
+        Defaults come from the stored start ledger and the node's latest
+        ledger. The RPC node's retention window is probed so ledgers it has
+        already pruned are reported separately (they cannot be backfilled).
+        Read-only; no writer lock needed.
+        """
+        with self.session_factory() as session:
+            ranges = db.get_coverage_ranges(session)
+            stored_start = db.get_state(session, db.STATE_START_LEDGER)
+
+        latest = self.rpc.get_latest_ledger()
+        audit_to = latest if to_ledger is None else min(to_ledger, latest)
+        if from_ledger is None:
+            if stored_start:
+                audit_from = int(stored_start)
+            elif ranges:
+                audit_from = ranges[0][0]
+            else:
+                audit_from = audit_to
+        else:
+            audit_from = from_ledger
+
+        if audit_from > audit_to:
+            return AuditResult(
+                from_ledger=audit_from,
+                to_ledger=audit_to,
+                latest_ledger=latest,
+                oldest_retained=None,
+                coverage=ranges,
+                gaps=[],
+                unrecoverable=[],
+            )
+
+        oldest: int | None = None
+        try:
+            probe = self.rpc.get_events(
+                start_ledger=audit_from,
+                limit=1,
+                contract_ids=self.config.contract_ids,
+            )
+            oldest = probe.oldest_ledger
+        except RetentionWindowError as err:
+            oldest = err.oldest_ledger
+
+        unrecoverable: list[tuple[int, int]] = []
+        effective_from = audit_from
+        if oldest is not None and audit_from < oldest:
+            unrecoverable.append((audit_from, min(oldest - 1, audit_to)))
+            effective_from = oldest
+
+        gaps = (
+            db.find_coverage_gaps(ranges, effective_from, audit_to)
+            if effective_from <= audit_to
+            else []
+        )
+        return AuditResult(
+            from_ledger=audit_from,
+            to_ledger=audit_to,
+            latest_ledger=latest,
+            oldest_retained=oldest,
+            coverage=ranges,
+            gaps=gaps,
+            unrecoverable=unrecoverable,
+        )
 
     # -- loop -------------------------------------------------------------------
 

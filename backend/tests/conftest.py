@@ -16,9 +16,15 @@ class FakeRpc:
     moves to the end of the scanned range, like Stellar RPC does.
     """
 
-    def __init__(self, events: list[dict[str, Any]] | None = None, latest: int = 1000) -> None:
+    def __init__(
+        self,
+        events: list[dict[str, Any]] | None = None,
+        latest: int = 1000,
+        oldest: int | None = None,
+    ) -> None:
         self.events = sorted(events or [], key=lambda e: e["id"])
         self.latest = latest
+        self.oldest = oldest
         self.calls: list[dict[str, Any]] = []
         self.fail_next: list[Exception] = []
 
@@ -50,6 +56,7 @@ class FakeRpc:
             events=[RawEvent.from_rpc(e) for e in page],
             cursor=next_cursor,
             latest_ledger=self.latest,
+            oldest_ledger=self.oldest,
         )
 
 

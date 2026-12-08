@@ -13,12 +13,13 @@ from soroban_indexer.indexer import (
     WriterLockError,
     event_to_row,
     jittered,
+    ledger_from_cursor,
     retention_help,
 )
 from soroban_indexer.rpc import RateLimitedError, RawEvent, RetentionWindowError, RpcError
 
 from .conftest import FakeRpc
-from .helpers import ALICE, BOB, OTHER, TOKEN, rpc_event
+from .helpers import ALICE, BOB, OTHER, TOKEN, event_id, rpc_event
 
 
 def cfg(**kw) -> Config:
@@ -414,6 +415,181 @@ def test_poll_once_stops_if_the_lock_is_stolen_mid_poll(session_factory):
     with pytest.raises(WriterLockError, match="lost the writer lock"):
         ix.poll_once()
     assert count(session_factory) == 3  # first page committed before the loss
+
+
+def coverage(session_factory) -> list[tuple[int, int]]:
+    with session_factory() as s:
+        return db.get_coverage_ranges(s)
+
+
+def test_poll_once_records_scanned_coverage(session_factory):
+    rpc = FakeRpc(events_at(1, 2, 3, 4, 5, 6, 7), latest=50)
+    Indexer(cfg(start_ledger=1), rpc, session_factory).poll_once()
+    assert coverage(session_factory) == [(1, 50)]
+
+
+def test_ledger_from_cursor_parses_toid():
+    assert ledger_from_cursor(event_id(123, tx=4)) == 123
+    assert ledger_from_cursor("nonsense") is None
+    assert ledger_from_cursor("0-0000000000") is None
+
+
+def test_upgraded_database_starts_coverage_at_cursor_ledger(session_factory):
+    # A DB indexed before coverage tracking: cursor at ledger 5, START_LEDGER=1.
+    with session_factory() as s:
+        db.set_state(s, db.STATE_CURSOR, event_id(5))
+        db.set_state(s, db.STATE_START_LEDGER, "1")
+        s.commit()
+    rpc = FakeRpc(events_at(*range(5, 11)), latest=50)
+    Indexer(cfg(start_ledger=1), rpc, session_factory).poll_once()
+    # Must not claim 1..4 were scanned just because START_LEDGER said 1.
+    assert coverage(session_factory) == [(5, 50)]
+
+
+def test_coverage_after_graceful_stop_merges_with_the_rest(session_factory):
+    rpc = FakeRpc(events_at(*range(1, 11)), latest=50)  # 10 events, page size 3
+    stop = threading.Event()
+    stop.set()
+    ix = Indexer(cfg(start_ledger=1), rpc, session_factory)
+    ix.poll_once(stop)  # stops on a full page: only ledgers before the last are safe
+    assert coverage(session_factory) == [(1, 2)]
+    ix.poll_once()
+    assert coverage(session_factory) == [(1, 50)]
+
+
+def test_backfill_indexes_only_the_requested_range(session_factory):
+    rpc = FakeRpc(events_at(*range(1, 11)), latest=50)
+    result = Indexer(cfg(start_ledger=1), rpc, session_factory).backfill(2, 5)
+    assert result.new_events == 4
+    assert result.coverage_to == 5 and result.complete
+    assert [e["ledger"] for e in rpc.events] == list(range(1, 11))  # sanity
+    with session_factory() as s:
+        ledgers = list(s.scalars(select(db.Event.ledger).order_by(db.Event.ledger)))
+    assert ledgers == [2, 3, 4, 5]
+    assert coverage(session_factory) == [(2, 5)]
+
+
+def test_backfill_is_idempotent(session_factory):
+    rpc = FakeRpc(events_at(*range(1, 11)), latest=50)
+    ix = Indexer(cfg(start_ledger=1), rpc, session_factory)
+    ix.backfill(2, 5)
+    again = ix.backfill(2, 5)
+    assert again.new_events == 0
+    assert again.coverage_to == 5
+    assert count(session_factory) == 4
+
+
+def test_backfill_does_not_touch_the_live_cursor(session_factory):
+    rpc = FakeRpc(events_at(*range(1, 11)), latest=50)
+    with session_factory() as s:
+        db.set_state(s, db.STATE_CURSOR, "stored-cursor")
+        db.set_state(s, db.STATE_LAST_LEDGER, "77")
+        db.set_state(s, db.STATE_LAST_POLL, "then")
+        s.commit()
+    Indexer(cfg(start_ledger=1), rpc, session_factory).backfill(2, 5)
+    assert state(session_factory, db.STATE_CURSOR) == "stored-cursor"
+    assert state(session_factory, db.STATE_LAST_LEDGER) == "77"
+    assert state(session_factory, db.STATE_LAST_POLL) == "then"
+
+
+def test_backfill_stops_after_events_beyond_to(session_factory):
+    rpc = FakeRpc(events_at(*range(1, 11)), latest=50)
+    result = Indexer(cfg(start_ledger=1), rpc, session_factory).backfill(1, 5)
+    assert result.coverage_to == 5 and result.complete
+    with session_factory() as s:
+        ledgers = list(s.scalars(select(db.Event.ledger).order_by(db.Event.ledger)))
+    assert ledgers == [1, 2, 3, 4, 5]
+
+
+def test_backfill_reports_partial_when_to_exceeds_the_node_head(session_factory):
+    rpc = FakeRpc(events_at(1, 2, 3), latest=10)
+    result = Indexer(cfg(start_ledger=1), rpc, session_factory).backfill(1, 20)
+    assert result.coverage_to == 10
+    assert result.complete is False
+    assert coverage(session_factory) == [(1, 10)]
+
+
+def test_backfill_is_blocked_by_the_writer_lock_unless_forced(session_factory):
+    rpc = FakeRpc(events_at(1, 2), latest=5)
+    holder = Indexer(cfg(start_ledger=1), rpc, session_factory)
+    holder.acquire_writer()
+    contender = Indexer(cfg(start_ledger=1), rpc, session_factory)
+    with pytest.raises(WriterLockError, match="another indexer"):
+        contender.backfill(1, 2)
+    forced = contender.backfill(1, 2, force=True)
+    assert forced.new_events == 2
+    with session_factory() as s:
+        assert db.get_writer_lock(s).holder is None  # released after the backfill
+
+
+def test_backfill_retention_error_is_actionable(session_factory):
+    rpc = FakeRpc([], latest=5000)
+    rpc.fail_next.append(RetentionWindowError("x", 1000, 5000))
+    with pytest.raises(RetentionWindowError) as exc:
+        Indexer(cfg(start_ledger=1), rpc, session_factory).backfill(10, 20)
+    msg = str(exc.value)
+    assert "outside the node's retention window" in msg
+    assert "1000..5000" in msg
+
+
+def test_backfill_rejects_bad_ranges(session_factory):
+    rpc = FakeRpc([], latest=10)
+    ix = Indexer(cfg(start_ledger=1), rpc, session_factory)
+    with pytest.raises(ValueError):
+        ix.backfill(0, 5)
+    with pytest.raises(ValueError):
+        ix.backfill(10, 5)
+
+
+def test_audit_reports_no_gaps_when_covered(session_factory):
+    with session_factory() as s:
+        db.record_coverage(s, 1, 100)
+        s.commit()
+    rpc = FakeRpc([], latest=100, oldest=1)
+    result = Indexer(cfg(start_ledger=1), rpc, session_factory).audit()
+    assert result.from_ledger == 1 and result.to_ledger == 100
+    assert result.oldest_retained == 1
+    assert result.gaps == [] and result.ok
+    assert result.to_dict()["ok"] is True
+
+
+def test_audit_finds_gaps(session_factory):
+    with session_factory() as s:
+        db.record_coverage(s, 1, 10)
+        db.record_coverage(s, 21, 50)
+        s.commit()
+    rpc = FakeRpc([], latest=50, oldest=1)
+    result = Indexer(cfg(start_ledger=1), rpc, session_factory).audit()
+    assert result.gaps == [(11, 20)]
+    assert result.ok is False
+
+
+def test_audit_separates_ledgers_past_retention(session_factory):
+    with session_factory() as s:
+        db.record_coverage(s, 50, 100)
+        s.commit()
+    rpc = FakeRpc([], latest=100, oldest=50)
+    result = Indexer(cfg(start_ledger=1), rpc, session_factory).audit(10, 100)
+    assert result.oldest_retained == 50
+    assert result.unrecoverable == [(10, 49)]
+    assert result.gaps == []
+
+
+def test_audit_clamps_to_the_node_latest_ledger(session_factory):
+    with session_factory() as s:
+        db.record_coverage(s, 5, 30)
+        s.commit()
+    rpc = FakeRpc([], latest=30)
+    result = Indexer(cfg(start_ledger=5), rpc, session_factory).audit(to_ledger=99)
+    assert result.from_ledger == 5
+    assert result.to_ledger == 30  # clamped; 31..99 do not exist yet
+    assert result.gaps == []
+
+
+def test_audit_from_after_to_has_no_gaps(session_factory):
+    rpc = FakeRpc([], latest=10)
+    result = Indexer(cfg(start_ledger=1), rpc, session_factory).audit(50, 10)
+    assert result.gaps == [] and result.unrecoverable == []
 
 
 def test_rate_limited_retry_honours_retry_after(session_factory, monkeypatch):

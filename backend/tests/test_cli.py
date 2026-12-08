@@ -131,6 +131,55 @@ def test_signal_handler_sets_stop(env, monkeypatch):
     assert cli.main(["index"]) == 0
 
 
+def test_backfill_command(env, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "RpcClient", FakeRpcClient)
+    assert cli.main(["backfill", "--from", "1", "--to", "2"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["new_events"] == 2
+    assert out["coverage_to"] == 2 and out["complete"] is True
+
+
+def test_backfill_rejects_bad_range(env, capsys):
+    assert cli.main(["backfill", "--from", "5", "--to", "1"]) == 2
+    assert "1 <= --from <= --to" in capsys.readouterr().err
+
+
+def test_backfill_reports_writer_lock_failure(env, monkeypatch):
+    monkeypatch.setattr(cli, "RpcClient", FakeRpcClient)
+
+    def boom(self, *a, **kw):
+        raise cli.WriterLockError("held")
+
+    monkeypatch.setattr(cli.Indexer, "backfill", boom)
+    assert cli.main(["backfill", "--from", "1", "--to", "2"]) == 1
+
+
+def test_audit_reports_ok_after_backfill(env, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "RpcClient", FakeRpcClient)
+    assert cli.main(["backfill", "--from", "1", "--to", "5"]) == 0
+    capsys.readouterr()
+    assert cli.main(["audit", "--from", "1", "--to", "5"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and out["gaps"] == []
+
+
+def test_audit_exits_nonzero_on_gaps(env, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "RpcClient", FakeRpcClient)
+    assert cli.main(["audit", "--from", "1", "--to", "5"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["gaps"] == [[1, 5]]
+
+
+def test_audit_reports_rpc_failure(env, monkeypatch):
+    monkeypatch.setattr(cli, "RpcClient", FakeRpcClient)
+
+    def boom(self, *a, **kw):
+        raise cli.RpcError("down")
+
+    monkeypatch.setattr(cli.Indexer, "audit", boom)
+    assert cli.main(["audit"]) == 1
+
+
 def test_requires_command():
     with pytest.raises(SystemExit):
         cli.main([])

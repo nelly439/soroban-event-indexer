@@ -147,6 +147,21 @@ class IndexerLock(Base):
     heartbeat: Mapped[float] = mapped_column(Float, nullable=False)
 
 
+class LedgerCoverage(Base):
+    """A contiguous, inclusive range of ledgers the indexer has fully scanned.
+
+    Ranges are merged as they are recorded, so the table stays small. Rows with
+    no events between them still count as scanned; a gap here means the indexer
+    never looked at those ledgers (as opposed to them simply having no events).
+    """
+
+    __tablename__ = "ledger_coverage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    start_ledger: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    end_ledger: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 def make_engine(database_url: str) -> Engine:
     """Create an engine. For SQLite, enables WAL so the API can read while indexing."""
     kwargs: dict[str, Any] = {"pool_pre_ping": True}
@@ -366,6 +381,74 @@ def get_writer_lock(session: Session) -> WriterLock:
     if row is None:
         return WriterLock(acquired=False)
     return WriterLock(acquired=False, holder=row.owner, heartbeat=row.heartbeat)
+
+
+# --- ledger coverage -----------------------------------------------------------
+
+
+def coverage_end(session: Session) -> int | None:
+    """Highest fully-scanned ledger, or ``None`` if nothing is recorded yet."""
+    return session.scalar(select(func.max(LedgerCoverage.end_ledger)))
+
+
+def get_coverage_ranges(session: Session) -> list[tuple[int, int]]:
+    """All scanned ranges as sorted ``(start, end)`` inclusive pairs."""
+    rows = session.scalars(select(LedgerCoverage).order_by(LedgerCoverage.start_ledger))
+    return [(r.start_ledger, r.end_ledger) for r in rows]
+
+
+def record_coverage(session: Session, start_ledger: int, end_ledger: int) -> None:
+    """Record that ``[start_ledger, end_ledger]`` was fully scanned (caller commits).
+
+    Adjacent and overlapping ranges are merged into one so the table has at
+    most one row per disjoint scanned span.
+    """
+    if end_ledger < start_ledger:
+        return
+    overlapping = list(
+        session.scalars(
+            select(LedgerCoverage)
+            .where(
+                LedgerCoverage.end_ledger >= start_ledger - 1,
+                LedgerCoverage.start_ledger <= end_ledger + 1,
+            )
+            .order_by(LedgerCoverage.start_ledger)
+        )
+    )
+    if not overlapping:
+        session.add(LedgerCoverage(start_ledger=start_ledger, end_ledger=end_ledger))
+        return
+    merged_start = min(start_ledger, overlapping[0].start_ledger)
+    merged_end = max(end_ledger, max(r.end_ledger for r in overlapping))
+    for row in overlapping:
+        session.delete(row)
+    session.add(LedgerCoverage(start_ledger=merged_start, end_ledger=merged_end))
+
+
+def find_coverage_gaps(
+    ranges: Sequence[tuple[int, int]], start_ledger: int, end_ledger: int
+) -> list[tuple[int, int]]:
+    """Uncovered inclusive subranges within ``[start_ledger, end_ledger]``."""
+    if end_ledger < start_ledger:
+        return []
+    gaps: list[tuple[int, int]] = []
+    cursor = start_ledger
+    for lo, hi in sorted(ranges):
+        if hi < cursor:
+            continue
+        if lo > cursor:
+            gaps.append((cursor, min(end_ledger, lo - 1)))
+        cursor = max(cursor, hi + 1)
+        if cursor > end_ledger:
+            break
+    if cursor <= end_ledger:
+        gaps.append((cursor, end_ledger))
+    return gaps
+
+
+def coverage_gaps(session: Session, start_ledger: int, end_ledger: int) -> list[tuple[int, int]]:
+    """Uncovered subranges within ``[start_ledger, end_ledger]`` from the database."""
+    return find_coverage_gaps(get_coverage_ranges(session), start_ledger, end_ledger)
 
 
 # --- events --------------------------------------------------------------------

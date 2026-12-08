@@ -16,6 +16,15 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `RPC_MAX_RPS` caps client-side RPC requests per second (default `0` = no cap).
   HTTP 429 responses now honour the `Retry-After` header: the indexer waits at
   least the requested delay.
+- Scanned ledger ranges are recorded in the new `ledger_coverage` table
+  (merged into disjoint spans) as the indexer works, so "no events" can be
+  told apart from "never scanned".
+- `soroban-indexer backfill --from L --to L`: idempotently re-index an explicit
+  ledger range under the writer lock without moving the live cursor. Reports
+  `complete: false` when `--to` is past the node head.
+- `soroban-indexer audit [--from L] [--to L]`: print scanned-ledger gaps and
+  the part older than RPC retention as JSON; exits `1` when actionable gaps
+  exist.
 - `GET /metrics`: Prometheus text-format gauges for event counters, per-type
   breakdown, indexer lag and last-seen ledger. Unknown values are omitted.
 - `GET /health` now reports `indexer.last_poll_at`, `last_poll_age_seconds`

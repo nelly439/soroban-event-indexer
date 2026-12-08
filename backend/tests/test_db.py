@@ -1,5 +1,6 @@
 """Schema migration from the 0.1.0 layout (no topic1..topic3 columns)."""
 
+import pytest
 from sqlalchemy import (
     JSON,
     Boolean,
@@ -113,7 +114,6 @@ def test_concurrent_column_add_is_tolerated(engine, monkeypatch):
 
 
 def test_real_alter_failure_is_raised(engine, monkeypatch):
-    import pytest
     from sqlalchemy.exc import DBAPIError
 
     inspector = _StaleInspector(inspect(engine), stale=99)
@@ -181,3 +181,54 @@ def test_writer_lock_release_only_by_owner(session_factory):
         assert db.get_writer_lock(s).holder is None
     with session_factory() as s:
         assert db.acquire_writer_lock(s, "b", 60, now=1001.0).acquired
+
+
+# --- ledger coverage -----------------------------------------------------------
+
+
+def test_record_coverage_merges_adjacent_overlapping_and_bridging(session_factory):
+    with session_factory() as s:
+        db.record_coverage(s, 10, 20)
+        db.record_coverage(s, 21, 30)  # adjacent
+        s.commit()
+        assert db.get_coverage_ranges(s) == [(10, 30)]
+        db.record_coverage(s, 15, 25)  # contained
+        db.record_coverage(s, 40, 50)  # separate
+        s.commit()
+        assert db.get_coverage_ranges(s) == [(10, 30), (40, 50)]
+        db.record_coverage(s, 31, 39)  # bridges the two
+        s.commit()
+        assert db.get_coverage_ranges(s) == [(10, 50)]
+        assert db.coverage_end(s) == 50
+
+
+def test_record_coverage_ignores_empty_range(session_factory):
+    with session_factory() as s:
+        db.record_coverage(s, 10, 9)
+        s.commit()
+        assert db.get_coverage_ranges(s) == []
+        assert db.coverage_end(s) is None
+
+
+@pytest.mark.parametrize(
+    ("ranges", "lo", "hi", "expected"),
+    [
+        ([(10, 20), (30, 40)], 1, 50, [(1, 9), (21, 29), (41, 50)]),
+        ([(10, 20), (30, 40)], 10, 40, [(21, 29)]),
+        ([(10, 20), (30, 40)], 15, 35, [(21, 29)]),
+        ([], 1, 5, [(1, 5)]),
+        ([(10, 20), (30, 40)], 60, 70, [(60, 70)]),
+        ([(10, 20), (30, 40)], 50, 40, []),
+        ([(10, 20), (30, 40)], 10, 20, []),
+    ],
+)
+def test_find_coverage_gaps(ranges, lo, hi, expected):
+    assert db.find_coverage_gaps(ranges, lo, hi) == expected
+
+
+def test_coverage_gaps_reads_the_database(session_factory):
+    with session_factory() as s:
+        db.record_coverage(s, 5, 10)
+        db.record_coverage(s, 20, 25)
+        s.commit()
+        assert db.coverage_gaps(s, 1, 30) == [(1, 4), (11, 19), (26, 30)]
