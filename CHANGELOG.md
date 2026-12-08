@@ -30,6 +30,15 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   replay, `limit`, a `cursor` query parameter and resumable `Last-Event-ID`;
   idle streams send keep-alive comments. It polls the database, so it works
   with multiple API replicas.
+- Schema migrations are now managed by Alembic and recorded in
+  `alembic_version`; `index`, `serve` and `init-db` migrate on start. Fresh
+  databases are created by the initial revision, and pre-Alembic databases
+  (including 0.1.0) are upgraded and stamped without losing data. Added
+  `make db-migrate` and `make db-revision`.
+- `RETENTION_LEDGERS`: keep only events from the newest N scanned ledgers and
+  prune older ones after each poll (`0` = keep everything). The new
+  `soroban-indexer prune [--keep N]` command applies the window immediately.
+  Cursor, lock and scanned-ledger coverage are left untouched.
 - `GET /metrics`: Prometheus text-format gauges for event counters, per-type
   breakdown, indexer lag and last-seen ledger. Unknown values are omitted.
 - `GET /health` now reports `indexer.last_poll_at`, `last_poll_age_seconds`

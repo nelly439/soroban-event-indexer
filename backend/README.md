@@ -23,7 +23,8 @@ Layout:
 | `config.py` | Environment variables → validated `Config` (single source of truth: `ENV_VARS`). |
 | `rpc.py` | Thin JSON-RPC client for `getLatestLedger` / `getEvents`; error classification. |
 | `decoder.py` | `SCVal` XDR → JSON-safe values. |
-| `db.py` | SQLAlchemy models and queries (SQLite / PostgreSQL). |
+| `db.py` | SQLAlchemy models, queries and Alembic upgrade entry point (SQLite / PostgreSQL). |
+| `migrations/` | Alembic environment and schema revisions. |
 | `indexer.py` | Polling loop: pagination, atomic cursor, backoff. |
 | `api.py` | FastAPI app. |
 | `cli.py` | `soroban-indexer` command. |

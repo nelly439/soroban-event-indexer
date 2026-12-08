@@ -23,6 +23,8 @@ Stellar RPC ──getEvents──▶ indexer ──▶ SQLite / PostgreSQL ◀�
   an explicit range without disturbing the live cursor.
 * **Live updates**: `GET /events/stream` follows new events over Server-Sent
   Events, with resumable `Last-Event-ID` and the same filters as `GET /events`.
+* **Bounded storage**: `RETENTION_LEDGERS` prunes events older than a window
+  after each poll, and `soroban-indexer prune` applies it on demand.
 * **Zero-config start**: defaults to SQLite and the public testnet RPC.
 
 ## Quick start (Docker)
@@ -81,6 +83,7 @@ refuses to start if ports 8900, 8000 or 5173 are busy.
 ```sh
 curl 'localhost:8000/events?contract_id=CDLZ...&topic0=transfer&limit=10'
 curl 'localhost:8000/events/0004299262267392000-0000000000'
+curl -N 'localhost:8000/events/stream?topic0=transfer&from_ledger=1000'
 curl  localhost:8000/contracts
 curl  localhost:8000/stats
 ```

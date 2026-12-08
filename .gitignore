@@ -27,3 +27,4 @@ coverage/
 # Local artefacts
 .e2e-work/
 .demo-work/
+backend/build/

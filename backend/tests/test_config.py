@@ -18,6 +18,7 @@ def test_defaults():
     assert cfg.backoff_initial_seconds == 1.0
     assert cfg.backoff_max_seconds == 60.0
     assert cfg.writer_lease_seconds == 120.0
+    assert cfg.retention_ledgers == 0
     assert cfg.api_host == "0.0.0.0"
     assert cfg.api_port == 8000
     assert cfg.cors_origins == ("*",)
@@ -38,6 +39,7 @@ def test_every_env_var_has_a_default_entry():
         "BACKOFF_INITIAL_SECONDS",
         "BACKOFF_MAX_SECONDS",
         "WRITER_LEASE_SECONDS",
+        "RETENTION_LEDGERS",
         "API_HOST",
         "API_PORT",
         "CORS_ORIGINS",
@@ -59,6 +61,7 @@ def test_full_override():
             "BACKOFF_INITIAL_SECONDS": "2",
             "BACKOFF_MAX_SECONDS": "10",
             "WRITER_LEASE_SECONDS": "45",
+            "RETENTION_LEDGERS": "1000",
             "API_HOST": "127.0.0.1",
             "API_PORT": "9000",
             "CORS_ORIGINS": "http://a.test, http://b.test",
@@ -71,6 +74,7 @@ def test_full_override():
     assert cfg.page_limit == 200
     assert cfg.rpc_max_rps == 12.5
     assert cfg.writer_lease_seconds == 45.0
+    assert cfg.retention_ledgers == 1000
     assert cfg.api_port == 9000
     assert cfg.cors_origins == ("http://a.test", "http://b.test")
     assert cfg.log_level == "DEBUG"
@@ -95,6 +99,7 @@ def test_blank_values_fall_back_to_defaults():
         ({"POLL_INTERVAL_SECONDS": "-1"}, ">= 0.0"),
         ({"RPC_MAX_RPS": "-1"}, "RPC_MAX_RPS must be >= 0.0"),
         ({"WRITER_LEASE_SECONDS": "0"}, "WRITER_LEASE_SECONDS must be >= 1.0"),
+        ({"RETENTION_LEDGERS": "-1"}, "RETENTION_LEDGERS must be >= 0"),
         ({"LOG_LEVEL": "LOUD"}, "LOG_LEVEL"),
         ({"BACKOFF_INITIAL_SECONDS": "10", "BACKOFF_MAX_SECONDS": "5"}, "BACKOFF_MAX_SECONDS"),
         ({"CONTRACT_IDS": "GABC"}, "not a contract address"),

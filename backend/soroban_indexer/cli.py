@@ -5,6 +5,7 @@ Commands:
 * ``index``         run the polling indexer (``--once`` for a single poll)
 * ``backfill``      re-index an explicit ledger range without moving the cursor
 * ``audit``         report scanned-ledger gaps (and anything past RPC retention)
+* ``prune``         delete events older than the retention window
 * ``serve``         run the REST API with uvicorn
 * ``init-db``       create tables and exit
 * ``reset-cursor``  forget the stored cursor / start ledger
@@ -75,6 +76,7 @@ def cmd_index(config: Config, once: bool, force: bool = False) -> int:
                         "pages": result.pages,
                         "cursor": result.cursor,
                         "latest_ledger": result.latest_ledger,
+                        "pruned_events": result.pruned_events,
                     }
                 )
             )
@@ -129,6 +131,20 @@ def cmd_audit(config: Config, from_ledger: int | None, to_ledger: int | None) ->
             return 1
     print(json.dumps(result.to_dict(), indent=2))
     return 0 if result.ok else 1
+
+
+def cmd_prune(config: Config, keep_ledgers: int | None) -> int:
+    """Delete events older than the retention window and print the count."""
+    keep = config.retention_ledgers if keep_ledgers is None else keep_ledgers
+    if keep <= 0:
+        print("prune needs RETENTION_LEDGERS > 0 or --keep N", file=sys.stderr)
+        return 2
+    engine = db.make_engine(config.database_url)
+    db.init_db(engine)
+    with db.make_session_factory(engine)() as session:
+        deleted = db.prune_events(session, keep)
+    print(json.dumps({"keep_ledgers": keep, "pruned_events": deleted}))
+    return 0
 
 
 def cmd_serve(config: Config) -> int:
@@ -207,6 +223,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit = sub.add_parser("audit", help="report scanned-ledger gaps as JSON")
     p_audit.add_argument("--from", dest="from_ledger", type=int, default=None)
     p_audit.add_argument("--to", dest="to_ledger", type=int, default=None)
+    p_prune = sub.add_parser("prune", help="delete events older than the retention window")
+    p_prune.add_argument(
+        "--keep",
+        dest="keep_ledgers",
+        type=int,
+        default=None,
+        help="ledgers to keep (default: RETENTION_LEDGERS)",
+    )
     sub.add_parser("serve", help="run the REST API")
     sub.add_parser("init-db", help="create database tables")
     sub.add_parser("reset-cursor", help="forget the stored cursor and start ledger")
@@ -229,6 +253,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_backfill(config, args.from_ledger, args.to_ledger, args.force)
     if args.command == "audit":
         return cmd_audit(config, args.from_ledger, args.to_ledger)
+    if args.command == "prune":
+        return cmd_prune(config, args.keep_ledgers)
     if args.command == "serve":
         return cmd_serve(config)
     if args.command == "init-db":

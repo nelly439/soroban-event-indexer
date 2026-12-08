@@ -115,6 +115,8 @@ class PollResult:
     pages: int
     cursor: str | None
     latest_ledger: int | None
+    #: Events removed by retention during this poll (0 when disabled).
+    pruned_events: int = 0
 
 
 @dataclass
@@ -357,6 +359,7 @@ class Indexer:
         """
         new_events = 0
         pages = 0
+        pruned = 0
         latest: int | None = None
         acquired_here = self._ensure_locked()
         try:
@@ -389,10 +392,18 @@ class Indexer:
                         cursor, start = page.cursor, None
                     if short or stalled or (stop is not None and stop.is_set()):
                         break
+                if self.config.retention_ledgers > 0:
+                    pruned = db.prune_events(session, self.config.retention_ledgers)
         finally:
             if acquired_here:
                 self.release_writer()
-        return PollResult(new_events=new_events, pages=pages, cursor=cursor, latest_ledger=latest)
+        return PollResult(
+            new_events=new_events,
+            pages=pages,
+            cursor=cursor,
+            latest_ledger=latest,
+            pruned_events=pruned,
+        )
 
     # -- maintenance ------------------------------------------------------------
 
@@ -623,11 +634,12 @@ class Indexer:
                     delay = jittered(backoff)
                     log.exception("unexpected error in indexer loop, retrying in %.1fs", delay)
                 else:
-                    if result.new_events or result.pages > 1:
+                    if result.new_events or result.pages > 1 or result.pruned_events:
                         log.info(
-                            "indexed %d new events in %d page(s); latest ledger %s",
+                            "indexed %d new events in %d page(s), pruned %d; latest ledger %s",
                             result.new_events,
                             result.pages,
+                            result.pruned_events,
                             result.latest_ledger,
                         )
                     if on_poll is not None:

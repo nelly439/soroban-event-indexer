@@ -180,6 +180,30 @@ def test_audit_reports_rpc_failure(env, monkeypatch):
     assert cli.main(["audit"]) == 1
 
 
+def test_index_once_applies_configured_retention(env, capsys, monkeypatch):
+    monkeypatch.setenv("RETENTION_LEDGERS", "1")
+    monkeypatch.setattr(cli, "RpcClient", FakeRpcClient)
+    assert cli.main(["index", "--once"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["pruned_events"] == 2
+
+
+def test_prune_command(env, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "RpcClient", FakeRpcClient)
+    assert cli.main(["index", "--once"]) == 0
+    capsys.readouterr()
+    assert cli.main(["prune", "--keep", "1"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == {"keep_ledgers": 1, "pruned_events": 2}
+    assert cli.main(["status"]) == 0
+    assert json.loads(capsys.readouterr().out)["total_events"] == 0
+
+
+def test_prune_needs_a_positive_keep(env, capsys):
+    assert cli.main(["prune"]) == 2
+    assert "RETENTION_LEDGERS > 0" in capsys.readouterr().err
+
+
 def test_requires_command():
     with pytest.raises(SystemExit):
         cli.main([])

@@ -28,6 +28,7 @@ ENV_VARS: dict[str, str] = {
     "BACKOFF_INITIAL_SECONDS": "1",
     "BACKOFF_MAX_SECONDS": "60",
     "WRITER_LEASE_SECONDS": "120",
+    "RETENTION_LEDGERS": "0",
     "API_HOST": "0.0.0.0",
     "API_PORT": "8000",
     "CORS_ORIGINS": "*",
@@ -62,6 +63,7 @@ class Config:
     backoff_initial_seconds: float = 1.0
     backoff_max_seconds: float = 60.0
     writer_lease_seconds: float = 120.0
+    retention_ledgers: int = 0
     api_host: str = ENV_VARS["API_HOST"]
     api_port: int = 8000
     cors_origins: tuple[str, ...] = ("*",)
@@ -161,6 +163,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         backoff_initial_seconds=backoff_initial,
         backoff_max_seconds=backoff_max,
         writer_lease_seconds=_parse_float(env, "WRITER_LEASE_SECONDS", minimum=1.0),
+        retention_ledgers=_parse_int(env, "RETENTION_LEDGERS", minimum=0),
         api_host=_get(env, "API_HOST"),
         api_port=_parse_int(env, "API_PORT", minimum=1, maximum=65535),
         cors_origins=origins or ("*",),

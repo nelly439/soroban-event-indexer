@@ -4,7 +4,7 @@ BIN     := backend/.venv/bin
 COMPOSE := docker compose
 
 .PHONY: help install test test-backend test-frontend e2e lint typecheck docs-check check \
-        build demo up up-postgres up-demo down clean testnet-smoke
+        db-migrate db-revision build demo up up-postgres up-demo down clean testnet-smoke
 
 help:  ## Show this help
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -25,6 +25,12 @@ test-frontend:  ## Frontend unit tests
 
 e2e:  ## End-to-end tests (real processes against the fake RPC)
 	$(BIN)/pytest tests-e2e -p no:cacheprovider
+
+db-migrate:  ## Apply Alembic migrations to DATABASE_URL
+	cd backend && .venv/bin/alembic upgrade head
+
+db-revision:  ## Create a migration from model changes: make db-revision M="add x"
+	cd backend && .venv/bin/alembic revision --autogenerate -m '$(M)'
 
 lint:  ## Ruff lint + format check
 	cd backend && .venv/bin/ruff check . ../tests-e2e ../scripts && .venv/bin/ruff format --check . ../tests-e2e ../scripts
@@ -60,4 +66,4 @@ down:  ## Docker: stop every variant (keeps volumes)
 	$(COMPOSE) -f docker-compose.yml -f docker-compose.postgres.yml -f docker-compose.demo.yml down
 
 clean:  ## Remove local build/test artefacts
-	rm -rf frontend/dist .demo-work .e2e-work backend/.coverage backend/.pytest_cache
+	rm -rf frontend/dist .demo-work .e2e-work backend/build backend/.coverage backend/.pytest_cache

@@ -17,8 +17,14 @@ import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
+from alembic import command
+from alembic.config import Config as AlembicConfig
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from alembic.util import CommandError
 from sqlalchemy import (
     JSON,
     Boolean,
@@ -193,19 +199,84 @@ def topic_keys(topics: Sequence[Any]) -> list[str | None]:
     return keys
 
 
-def init_db(engine: Engine) -> None:
-    """Create tables and indexes if they do not exist, and upgrade older schemas.
+#: Alembic script directory shipped inside the package.
+MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 
-    Databases created by 0.1.0 lack the ``topic1``..``topic3`` columns: they
-    are added and filled from the stored decoded topics. Safe to run from
-    several processes at once (the indexer and the API both call it).
-    """
+
+def _alembic_config(engine: Engine) -> AlembicConfig:
+    """Alembic config pointing at the packaged migrations and this engine's URL."""
+    url = engine.url.render_as_string(hide_password=False)
+    cfg = AlembicConfig()
+    cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
+    cfg.set_main_option("sqlalchemy.url", url)
+    cfg.attributes["database_url"] = url
+    return cfg
+
+
+def _current_revision(engine: Engine) -> str | None:
+    """Version stored in ``alembic_version``, or ``None`` for a fresh database."""
+    with engine.connect() as conn:
+        return MigrationContext.configure(conn).get_current_revision()
+
+
+def _run_migrations(engine: Engine) -> None:
+    """Upgrade to head, tolerating another process that migrated first."""
+    cfg = _alembic_config(engine)
+    head = ScriptDirectory.from_config(cfg).get_current_head()
+    for attempt in range(3):
+        try:
+            with engine.begin() as conn:
+                cfg.attributes["connection"] = conn
+                command.upgrade(cfg, "head")
+            return
+        except (CommandError, DBAPIError):
+            if _current_revision(engine) == head:
+                return
+            if attempt == 2:
+                raise
+            time.sleep(0.2 * (attempt + 1))
+        finally:
+            cfg.attributes.pop("connection", None)
+
+
+def _stamp_head(engine: Engine) -> None:
+    """Mark an existing schema as current without running migrations."""
+    cfg = _alembic_config(engine)
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.stamp(cfg, "head")
+    cfg.attributes.pop("connection", None)
+
+
+def _upgrade_pre_alembic(engine: Engine) -> None:
+    """Bring a database created before Alembic up to the initial schema."""
     Base.metadata.create_all(engine)
     added = _add_missing_topic_columns(engine)
     if added:
         _backfill_topic_columns(engine)
     for index in Base.metadata.tables["events"].indexes:
         index.create(engine, checkfirst=True)
+    _stamp_head(engine)
+
+
+def init_db(engine: Engine) -> None:
+    """Create or migrate the schema to the latest revision.
+
+    Fresh databases are created by the Alembic migrations. Databases created
+    before Alembic (including 0.1.0, which lacks ``topic1``..``topic3``) are
+    upgraded in place and then stamped at the current revision, so no data is
+    lost and later migrations apply normally. Safe to run from several
+    processes at once (the indexer and the API both call it).
+    """
+    tables = set(inspect(engine).get_table_names())
+    has_events = "events" in tables
+    columns = {c["name"] for c in inspect(engine).get_columns("events")} if has_events else set()
+    pre_alembic = has_events and "alembic_version" not in tables
+    missing_topic_columns = has_events and not set(ADDED_TOPIC_COLUMNS) <= columns
+    if pre_alembic or missing_topic_columns:
+        _upgrade_pre_alembic(engine)
+        return
+    _run_migrations(engine)
 
 
 def _add_missing_topic_columns(engine: Engine) -> list[str]:
@@ -477,6 +548,38 @@ def insert_events_ignore_duplicates(session: Session, rows: Sequence[dict[str, A
     new = [Event(**r) for r in rows if r["id"] not in existing]  # pragma: no cover
     session.add_all(new)  # pragma: no cover
     return len(new)  # pragma: no cover
+
+
+def prune_events(
+    session: Session,
+    keep_ledgers: int,
+    reference_ledger: int | None = None,
+) -> int:
+    """Delete events older than the newest ``keep_ledgers`` ledgers.
+
+    ``keep_ledgers <= 0`` disables pruning. The reference defaults to the
+    highest scanned ledger (falling back to the newest stored event), so quiet
+    contracts still age out. Caller does not need to commit: like the lock
+    helpers, this function commits the delete and returns the row count.
+    Coverage records are intentionally kept: they describe what was scanned,
+    not what is still retained.
+    """
+    if keep_ledgers <= 0:
+        return 0
+    reference = reference_ledger
+    if reference is None:
+        reference = coverage_end(session)
+    if reference is None:
+        reference = session.scalar(select(func.max(Event.ledger)))
+    if reference is None:
+        return 0
+    cutoff = reference - keep_ledgers + 1
+    result = session.execute(delete(Event).where(Event.ledger < cutoff))
+    session.commit()
+    deleted = _rowcount(result)
+    if deleted:
+        log.info("retention: pruned %d event(s) below ledger %d", deleted, cutoff)
+    return deleted
 
 
 @dataclass

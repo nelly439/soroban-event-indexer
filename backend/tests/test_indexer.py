@@ -428,6 +428,23 @@ def test_poll_once_records_scanned_coverage(session_factory):
     assert coverage(session_factory) == [(1, 50)]
 
 
+def test_poll_once_applies_retention(session_factory):
+    rpc = FakeRpc(events_at(*range(1, 11)), latest=12)
+    result = Indexer(cfg(start_ledger=1, retention_ledgers=5), rpc, session_factory).poll_once()
+    assert result.pruned_events == 7  # keeps ledgers 8..12
+    with session_factory() as s:
+        ledgers = list(s.scalars(select(db.Event.ledger).order_by(db.Event.ledger)))
+    assert ledgers == [8, 9, 10]
+    assert coverage(session_factory) == [(1, 12)]  # scanning history is kept
+
+
+def test_poll_once_keeps_everything_when_retention_is_disabled(session_factory):
+    rpc = FakeRpc(events_at(*range(1, 11)), latest=12)
+    result = Indexer(cfg(start_ledger=1), rpc, session_factory).poll_once()
+    assert result.pruned_events == 0
+    assert count(session_factory) == 10
+
+
 def test_ledger_from_cursor_parses_toid():
     assert ledger_from_cursor(event_id(123, tx=4)) == 123
     assert ledger_from_cursor("nonsense") is None

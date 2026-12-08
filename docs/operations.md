@@ -101,6 +101,26 @@ Coverage tracking starts with the version that introduced it: on an older
 database the first run assumes everything up to the current cursor was covered.
 Run `backfill` for older ranges if you need to prove them.
 
+## Retention and pruning
+
+Storage grows with every indexed event. Set `RETENTION_LEDGERS=N` to keep only
+events from the newest N ledgers, measured against the highest ledger the
+indexer has scanned (not the node head), and delete older events after each
+poll. `0` (the default) keeps everything.
+
+```sh
+RETENTION_LEDGERS=100000 soroban-indexer index
+soroban-indexer prune --keep 100000     # apply a window immediately
+```
+
+Pruning deletes `events` rows only. The cursor, `last_seen_ledger`, the
+single-writer lock and `ledger_coverage` are kept, so the indexer never rewinds
+or loses its position. `audit` still reports what was scanned, but pruned
+events cannot be served by the API; `backfill` can re-fetch a range that is
+still inside the RPC node's retention window, though the next prune will delete
+it again if it is older than your configured window. This window is unrelated
+to the RPC node's own history window described above.
+
 ## CLI
 
 ```text
@@ -111,14 +131,17 @@ soroban-indexer backfill --from L --to L [--force]
                                  re-index a ledger range (idempotent; keeps the cursor)
 soroban-indexer audit [--from L] [--to L]
                                  print scanned-ledger gaps as JSON; exit 1 if any
+soroban-indexer prune [--keep N] delete events older than the retention window;
+                                 N defaults to RETENTION_LEDGERS
 soroban-indexer serve            run the REST API
-soroban-indexer init-db          create tables (both commands do this automatically)
+soroban-indexer init-db          create or migrate tables (all commands do this automatically)
 soroban-indexer reset-cursor     forget the cursor/start ledger; keeps events
 soroban-indexer status           print counters and indexer state as JSON
 ```
 
 Exit codes: `0` success, `1` RPC failure during `index --once`, a blocked
-`backfill`, or `audit` gaps, `2` invalid configuration or a bad backfill range.
+`backfill`, or `audit` gaps, `2` invalid configuration, a bad backfill range, or
+`prune` without a positive window.
 
 ## SQLite or PostgreSQL
 
@@ -133,17 +156,27 @@ database and the indexer starts again from `START_LEDGER`.
 
 ## Upgrading
 
-Both `index` and `serve` (and `init-db`) upgrade the database schema on start.
-From 0.1.0 the upgrade adds the `topic1`, `topic2` and `topic3` columns and
-fills them from the stored decoded topics, in batches of 1000 rows. It logs:
+The schema is managed by [Alembic](https://alembic.sqlalchemy.org/). Both
+`index` and `serve` (and `init-db`) migrate the database to the latest revision
+on start and record it in the `alembic_version` table. A fresh database is
+created by the initial migration.
+
+Databases created before Alembic are upgraded in place and then stamped at the
+current revision, so no data is lost and future migrations apply normally. That
+includes 0.1.0, where the upgrade adds `topic1`, `topic2` and `topic3` and
+fills them from the stored decoded topics in batches of 1000 rows:
 
 ```
 INFO soroban_indexer.db: schema upgrade: added events columns topic1, topic2, topic3
 INFO soroban_indexer.db: schema upgrade: filled topic1..topic3 for 64 existing events
 ```
 
-Take a backup first on large databases. The upgrade is safe to run from
-several processes at once.
+To run migrations explicitly (for example before starting a new image), use
+`make db-migrate` or `backend/.venv/bin/alembic -c backend/alembic.ini upgrade
+head`. After changing a model, generate a revision with
+`make db-revision M="add index"` and review the generated file. Take a backup
+first on large databases. The upgrade is safe to run from several processes at
+once.
 
 ## Backups
 

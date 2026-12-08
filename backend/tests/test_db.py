@@ -13,6 +13,7 @@ from sqlalchemy import (
     Text,
     inspect,
     select,
+    text,
 )
 
 from soroban_indexer import db
@@ -232,3 +233,75 @@ def test_coverage_gaps_reads_the_database(session_factory):
         db.record_coverage(s, 20, 25)
         s.commit()
         assert db.coverage_gaps(s, 1, 30) == [(1, 4), (11, 19), (26, 30)]
+
+
+# --- Alembic migrations --------------------------------------------------------
+
+
+def test_fresh_database_is_created_by_alembic(tmp_path):
+    engine = db.make_engine(f"sqlite:///{tmp_path / 'fresh.db'}")
+    try:
+        db.init_db(engine)
+        assert db._current_revision(engine) == "0001_initial"
+        assert set(inspect(engine).get_table_names()) == {
+            "alembic_version",
+            "events",
+            "indexer_lock",
+            "indexer_state",
+            "ledger_coverage",
+        }
+        indexes = {i["name"] for i in inspect(engine).get_indexes("events")}
+        assert {
+            "ix_events_ledger",
+            "ix_events_contract_ledger",
+            "ix_events_topic0",
+            "ix_events_topic1",
+            "ix_events_topic2",
+        } <= indexes
+    finally:
+        engine.dispose()
+
+
+def test_pre_alembic_database_is_upgraded_and_stamped(engine):
+    db.Base.metadata.drop_all(engine)
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE alembic_version"))
+    OLD.create_all(engine)
+    row = old_row(7)
+    with engine.begin() as conn:
+        conn.execute(OLD_EVENTS.insert(), [row])
+
+    db.init_db(engine)
+
+    assert db._current_revision(engine) == "0001_initial"
+    with db.make_session_factory(engine)() as s:
+        assert s.scalar(select(db.Event.id)) == row["id"]
+        assert s.scalar(select(db.Event.topic1)) == ALICE
+
+
+# --- retention -----------------------------------------------------------------
+
+
+def test_prune_events_keeps_the_newest_ledgers(session_factory):
+    rows = [event_to_row(RawEvent.from_rpc(rpc_event(n))) for n in range(1, 11)]
+    with session_factory() as s:
+        db.insert_events_ignore_duplicates(s, rows)
+        s.commit()
+        assert db.prune_events(s, 0) == 0  # disabled
+        assert db.prune_events(s, 3) == 7  # keep ledgers 8, 9, 10
+        ledgers = list(s.scalars(select(db.Event.ledger).order_by(db.Event.ledger)))
+    assert ledgers == [8, 9, 10]
+
+
+def test_prune_events_uses_coverage_as_the_reference(session_factory):
+    with session_factory() as s:
+        db.record_coverage(s, 1, 20)
+        db.insert_events_ignore_duplicates(s, [event_to_row(RawEvent.from_rpc(rpc_event(5)))])
+        s.commit()
+        assert db.prune_events(s, 5) == 1  # cutoff 16, based on scanned head 20
+        assert db.get_coverage_ranges(s) == [(1, 20)]  # retention keeps coverage
+
+
+def test_prune_events_without_data_is_a_noop(session_factory):
+    with session_factory() as s:
+        assert db.prune_events(s, 10) == 0
