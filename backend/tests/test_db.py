@@ -120,3 +120,64 @@ def test_real_alter_failure_is_raised(engine, monkeypatch):
     monkeypatch.setattr(db, "inspect", lambda _e: inspector)
     with pytest.raises(DBAPIError):
         db._add_missing_topic_columns(engine)
+
+
+# --- single-writer lock --------------------------------------------------------
+
+
+def test_writer_lock_acquire_then_block_other_owner(session_factory):
+    with session_factory() as s:
+        assert db.acquire_writer_lock(s, "a", 60, now=1000.0).acquired
+    with session_factory() as s:
+        info = db.acquire_writer_lock(s, "b", 60, now=1001.0)
+    assert not info.acquired
+    assert info.holder == "a"
+    assert info.heartbeat == 1000.0
+    assert info.age_seconds(now=1030.0) == 30.0
+
+
+def test_writer_lock_same_owner_can_reacquire(session_factory):
+    with session_factory() as s:
+        assert db.acquire_writer_lock(s, "a", 60, now=1000.0).acquired
+    with session_factory() as s:
+        assert db.acquire_writer_lock(s, "a", 60, now=1001.0).acquired
+
+
+def test_writer_lock_stale_holder_can_be_taken_over(session_factory):
+    with session_factory() as s:
+        assert db.acquire_writer_lock(s, "a", 60, now=1000.0).acquired
+    with session_factory() as s:
+        still_held = db.acquire_writer_lock(s, "b", 60, now=1059.0)
+    assert not still_held.acquired  # 59s < 60s lease
+    with session_factory() as s:
+        assert db.acquire_writer_lock(s, "b", 60, now=1061.0).acquired  # expired
+
+
+def test_writer_lock_force_takes_over_a_fresh_lock(session_factory):
+    with session_factory() as s:
+        assert db.acquire_writer_lock(s, "a", 60, now=1000.0).acquired
+    with session_factory() as s:
+        assert db.acquire_writer_lock(s, "b", 60, now=1001.0, force=True).acquired
+    with session_factory() as s:
+        assert db.get_writer_lock(s).holder == "b"
+
+
+def test_writer_lock_renew_only_by_owner(session_factory):
+    with session_factory() as s:
+        db.acquire_writer_lock(s, "a", 60, now=1000.0)
+    with session_factory() as s:
+        assert db.renew_writer_lock(s, "a", now=1010.0) is True
+        assert db.renew_writer_lock(s, "b", now=1011.0) is False
+
+
+def test_writer_lock_release_only_by_owner(session_factory):
+    with session_factory() as s:
+        db.acquire_writer_lock(s, "a", 60, now=1000.0)
+    with session_factory() as s:
+        db.release_writer_lock(s, "b")  # not the owner: no-op
+        assert db.get_writer_lock(s).holder == "a"
+        db.release_writer_lock(s, "a")
+        assert db.get_writer_lock(s).acquired is False
+        assert db.get_writer_lock(s).holder is None
+    with session_factory() as s:
+        assert db.acquire_writer_lock(s, "b", 60, now=1001.0).acquired

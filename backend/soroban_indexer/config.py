@@ -24,8 +24,10 @@ ENV_VARS: dict[str, str] = {
     "POLL_INTERVAL_SECONDS": "5",
     "PAGE_LIMIT": "100",
     "RPC_TIMEOUT_SECONDS": "30",
+    "RPC_MAX_RPS": "0",
     "BACKOFF_INITIAL_SECONDS": "1",
     "BACKOFF_MAX_SECONDS": "60",
+    "WRITER_LEASE_SECONDS": "120",
     "API_HOST": "0.0.0.0",
     "API_PORT": "8000",
     "CORS_ORIGINS": "*",
@@ -56,8 +58,10 @@ class Config:
     poll_interval_seconds: float = 5.0
     page_limit: int = 100
     rpc_timeout_seconds: float = 30.0
+    rpc_max_rps: float = 0.0
     backoff_initial_seconds: float = 1.0
     backoff_max_seconds: float = 60.0
+    writer_lease_seconds: float = 120.0
     api_host: str = ENV_VARS["API_HOST"]
     api_port: int = 8000
     cors_origins: tuple[str, ...] = ("*",)
@@ -153,8 +157,10 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         poll_interval_seconds=_parse_float(env, "POLL_INTERVAL_SECONDS", minimum=0.0),
         page_limit=_parse_int(env, "PAGE_LIMIT", minimum=1, maximum=MAX_PAGE_LIMIT),
         rpc_timeout_seconds=_parse_float(env, "RPC_TIMEOUT_SECONDS", minimum=0.1),
+        rpc_max_rps=_parse_float(env, "RPC_MAX_RPS", minimum=0.0),
         backoff_initial_seconds=backoff_initial,
         backoff_max_seconds=backoff_max,
+        writer_lease_seconds=_parse_float(env, "WRITER_LEASE_SECONDS", minimum=1.0),
         api_host=_get(env, "API_HOST"),
         api_port=_parse_int(env, "API_PORT", minimum=1, maximum=65535),
         cors_origins=origins or ("*",),

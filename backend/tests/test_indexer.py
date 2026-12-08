@@ -8,8 +8,14 @@ from stellar_sdk import scval
 from soroban_indexer import db
 from soroban_indexer import indexer as indexer_mod
 from soroban_indexer.config import Config
-from soroban_indexer.indexer import Indexer, event_to_row, jittered, retention_help
-from soroban_indexer.rpc import RawEvent, RetentionWindowError, RpcError
+from soroban_indexer.indexer import (
+    Indexer,
+    WriterLockError,
+    event_to_row,
+    jittered,
+    retention_help,
+)
+from soroban_indexer.rpc import RateLimitedError, RawEvent, RetentionWindowError, RpcError
 
 from .conftest import FakeRpc
 from .helpers import ALICE, BOB, OTHER, TOKEN, rpc_event
@@ -347,3 +353,89 @@ def test_event_to_row_undecodable_topic_has_no_key():
     row = event_to_row(RawEvent.from_rpc(rpc_event(5, topic_xdr=[good, "garbage"])))
     assert row["topic0"] == "transfer"
     assert row["topic1"] is None
+
+
+# --- single-writer lock --------------------------------------------------------
+
+
+def test_poll_once_refuses_when_another_owner_holds_lock(session_factory):
+    rpc = FakeRpc(events_at(1), latest=5)
+    holder = Indexer(cfg(start_ledger=1), rpc, session_factory)
+    holder.acquire_writer()
+    contender = Indexer(cfg(start_ledger=1), rpc, session_factory)
+    with pytest.raises(WriterLockError, match="another indexer"):
+        contender.poll_once()
+    assert count(session_factory) == 0  # the contender wrote nothing
+
+    holder.release_writer()
+    contender.poll_once()  # now it can write
+    assert count(session_factory) == 1
+
+
+def test_poll_once_releases_the_lock_when_it_acquired_it(session_factory):
+    rpc = FakeRpc(events_at(1), latest=5)
+    Indexer(cfg(start_ledger=1), rpc, session_factory).poll_once()
+    with session_factory() as s:
+        assert db.get_writer_lock(s).holder is None  # free again after --once
+
+
+def test_run_forever_refuses_to_start_when_lock_is_held(session_factory, caplog):
+    rpc = FakeRpc([], latest=5)
+    holder = Indexer(cfg(start_ledger=1), rpc, session_factory)
+    holder.acquire_writer()
+    contender = Indexer(cfg(start_ledger=1), rpc, session_factory)
+    with caplog.at_level(logging.INFO, logger="soroban_indexer.indexer"):
+        contender.run_forever(max_polls=1)
+    assert "cannot start indexer" in caplog.text
+    holder.release_writer()
+
+
+def test_run_forever_force_takes_over_and_releases_on_exit(session_factory):
+    rpc = FakeRpc([], latest=5)
+    holder = Indexer(cfg(start_ledger=1), rpc, session_factory)
+    holder.acquire_writer()
+    Indexer(cfg(start_ledger=1), rpc, session_factory).run_forever(max_polls=1, force_lock=True)
+    with session_factory() as s:
+        assert db.get_writer_lock(s).holder is None
+
+
+def test_poll_once_stops_if_the_lock_is_stolen_mid_poll(session_factory):
+    rpc = FakeRpc(events_at(*range(1, 7)), latest=50)  # 6 events, page size 3
+    ix = Indexer(cfg(start_ledger=1), rpc, session_factory)
+    ix.acquire_writer()
+    real = rpc.get_events
+
+    def steal_after_first_page(**kw):
+        with session_factory() as s:
+            db.acquire_writer_lock(s, "intruder", 60, force=True)
+        return real(**kw)
+
+    rpc.get_events = steal_after_first_page
+    with pytest.raises(WriterLockError, match="lost the writer lock"):
+        ix.poll_once()
+    assert count(session_factory) == 3  # first page committed before the loss
+
+
+def test_rate_limited_retry_honours_retry_after(session_factory, monkeypatch):
+    rpc = FakeRpc([], latest=10)
+    rpc.fail_next = [RateLimitedError("slow down", retry_after=3.0)]
+    waits = []
+
+    class RecordingEvent(threading.Event):
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            return False
+
+    ix = Indexer(
+        cfg(
+            start_ledger=1,
+            backoff_initial_seconds=1,
+            backoff_max_seconds=3,
+            poll_interval_seconds=7,
+        ),
+        rpc,
+        session_factory,
+    )
+    monkeypatch.setattr(indexer_mod, "_random", lambda: 0.0)  # jittered backoff = 0.5s
+    ix.run_forever(stop=RecordingEvent(), max_polls=1)
+    assert waits == [3.0]  # Retry-After beats the shorter jittered backoff

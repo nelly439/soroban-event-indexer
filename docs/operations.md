@@ -5,7 +5,8 @@
 The service is two processes sharing one database:
 
 * **indexer** (`soroban-indexer index`) polls Stellar RPC `getEvents` and writes
-  events. Run exactly **one** per database.
+  events. Run exactly **one** per database; the indexer enforces this with a
+  single-writer lock (see below).
 * **api** (`soroban-indexer serve`) answers HTTP requests. It only reads, so you
   can run as many replicas as you like.
 
@@ -21,9 +22,20 @@ The service is two processes sharing one database:
 * **Survives RPC outages.** Network errors, HTTP errors and rate limits (HTTP
   429) are retried with exponential backoff up to `BACKOFF_MAX_SECONDS`.
   Each wait is randomised between half and all of the current backoff, so
-  several indexers hitting the same outage do not retry in lockstep.
+  several indexers hitting the same outage do not retry in lockstep. When the
+  RPC node sends a `Retry-After` header on a 429, the indexer waits at least
+  that long (if it is longer than the backoff). Set `RPC_MAX_RPS` to cap
+  requests per second proactively instead of only reacting to 429s.
+* **One writer at a time.** Before polling, the indexer claims a row in the
+  `indexer_lock` table and renews a heartbeat as it works. A second indexer on
+  the same database refuses to start: it logs which owner holds the lock and
+  exits, so two processes cannot interleave pages and skip events. If a
+  process is killed without cleaning up, its lease (`WRITER_LEASE_SECONDS`)
+  expires and the next start takes over. `soroban-indexer index --force`
+  takes over immediately (use only when you are sure the old process is gone).
 * **Graceful shutdown.** `SIGINT`/`SIGTERM` stop the loop after the current
-  page; Docker's default 10 s stop timeout is plenty.
+  page and release the writer lock, so a restart needs no wait; Docker's
+  default 10 s stop timeout is plenty.
 
 ## The retention window
 
@@ -58,7 +70,9 @@ How to fix: Set START_LEDGER to 6055422 or earlier (check the network: ...
 ## CLI
 
 ```text
-soroban-indexer index [--once]   run the indexer (--once: one poll, print JSON summary)
+soroban-indexer index [--once] [--force]
+                                 run the indexer (--once: one poll, print JSON summary;
+                                 --force: take the writer lock even if another indexer holds it)
 soroban-indexer serve            run the REST API
 soroban-indexer init-db          create tables (both commands do this automatically)
 soroban-indexer reset-cursor     forget the cursor/start ledger; keeps events

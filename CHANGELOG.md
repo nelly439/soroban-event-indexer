@@ -8,6 +8,14 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Single-writer lock: the indexer claims a row in the new `indexer_lock` table
+  and renews a heartbeat while it works. A second indexer on the same database
+  refuses to start instead of interleaving pages, and a lock left by a killed
+  process expires after `WRITER_LEASE_SECONDS` (default 120). `index --force`
+  takes over immediately. The lock is released on graceful shutdown.
+- `RPC_MAX_RPS` caps client-side RPC requests per second (default `0` = no cap).
+  HTTP 429 responses now honour the `Retry-After` header: the indexer waits at
+  least the requested delay.
 - `GET /metrics`: Prometheus text-format gauges for event counters, per-type
   breakdown, indexer lag and last-seen ledger. Unknown values are omitted.
 - `GET /health` now reports `indexer.last_poll_at`, `last_poll_age_seconds`

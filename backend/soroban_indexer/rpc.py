@@ -8,7 +8,12 @@ from __future__ import annotations
 
 import itertools
 import re
+import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -35,6 +40,18 @@ class RpcError(Exception):
     def __init__(self, message: str, code: int | None = None) -> None:
         super().__init__(message)
         self.code = code
+
+
+class RateLimitedError(RpcError):
+    """The RPC node answered HTTP 429 (rate limited).
+
+    ``retry_after`` is the delay the server asked for (``Retry-After``), in
+    seconds, or ``None`` when the header was absent or unparseable.
+    """
+
+    def __init__(self, message: str, code: int = 429, retry_after: float | None = None) -> None:
+        super().__init__(message, code=code)
+        self.retry_after = retry_after
 
 
 class RetentionWindowError(RpcError):
@@ -133,6 +150,71 @@ def build_get_events_params(
     return params
 
 
+def parse_retry_after(value: str | None, now: float | None = None) -> float | None:
+    """Parse an HTTP ``Retry-After`` header into seconds from now.
+
+    Accepts both forms from RFC 9110: a number of seconds, or an HTTP-date.
+    Returns ``None`` when the header is missing or cannot be parsed.
+    """
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    current = datetime.fromtimestamp(now if now is not None else time.time(), tz=UTC)
+    return max(0.0, (when - current).total_seconds())
+
+
+class TokenBucket:
+    """Thread-safe token bucket limiting requests to ``rate`` per second.
+
+    A small burst (``capacity``, default one second's worth) is allowed. The
+    clock and sleep function are injectable so tests do not really wait.
+    """
+
+    def __init__(
+        self,
+        rate: float,
+        capacity: float | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.rate = rate
+        self.capacity = capacity if capacity is not None else max(1.0, rate)
+        self.tokens = self.capacity
+        self._clock = clock
+        self._sleep = sleep
+        self._updated = clock()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        """Block until one token is available (no-op when ``rate <= 0``)."""
+        if self.rate <= 0:
+            return
+        while True:
+            with self._lock:
+                now = self._clock()
+                elapsed = max(0.0, now - self._updated)
+                self._updated = now
+                self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
+                if self.tokens >= 1.0:
+                    self.tokens -= 1.0
+                    return
+                wait = (1.0 - self.tokens) / self.rate
+            self._sleep(wait)
+
+
 class RpcClient:
     """Synchronous client for a Stellar RPC endpoint."""
 
@@ -141,9 +223,11 @@ class RpcClient:
         url: str,
         timeout: float = 30.0,
         transport: httpx.BaseTransport | None = None,
+        max_rps: float = 0.0,
     ) -> None:
         self.url = url
         self._ids = itertools.count(1)
+        self._limiter = TokenBucket(max_rps) if max_rps > 0 else None
         self._http = httpx.Client(
             timeout=timeout,
             transport=transport,
@@ -165,12 +249,17 @@ class RpcClient:
         body: dict[str, Any] = {"jsonrpc": "2.0", "id": next(self._ids), "method": method}
         if params is not None:
             body["params"] = params
+        if self._limiter is not None:
+            self._limiter.acquire()
         try:
             resp = self._http.post(self.url, json=body)
         except httpx.HTTPError as exc:
             raise RpcError(f"{method}: transport error: {exc!r}") from exc
         if resp.status_code == 429:
-            raise RpcError(f"{method}: rate limited by RPC (HTTP 429)", code=429)
+            retry_after = parse_retry_after(resp.headers.get("Retry-After"))
+            raise RateLimitedError(
+                f"{method}: rate limited by RPC (HTTP 429)", code=429, retry_after=retry_after
+            )
         if resp.status_code >= 400:
             raise RpcError(
                 f"{method}: HTTP {resp.status_code}: {resp.text[:200]}", code=resp.status_code

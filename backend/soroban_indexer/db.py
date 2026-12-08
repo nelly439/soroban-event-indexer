@@ -13,6 +13,7 @@ Works on SQLite (default) and PostgreSQL.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,12 +23,14 @@ from sqlalchemy import (
     JSON,
     Boolean,
     DateTime,
+    Float,
     Index,
     Integer,
     String,
     Text,
     and_,
     create_engine,
+    delete,
     event,
     func,
     inspect,
@@ -38,7 +41,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from .decoder import UNDECODABLE_KEY, topic_key
@@ -49,6 +52,9 @@ STATE_CURSOR = "cursor"
 STATE_START_LEDGER = "start_ledger"
 STATE_LAST_LEDGER = "last_seen_ledger"
 STATE_LAST_POLL = "last_poll_at"
+
+#: ``indexer_lock`` is a single-row table; this is its fixed primary key.
+LOCK_ROW_ID = 1
 
 #: Rows per INSERT statement.
 INSERT_BATCH_SIZE = 500
@@ -123,6 +129,22 @@ class IndexerState(Base):
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class IndexerLock(Base):
+    """Single row recording which process may write to the database.
+
+    Only one indexer process may advance the cursor, otherwise two processes
+    could interleave pages and skip or overwrite events. The holder renews
+    ``heartbeat`` (Unix seconds) as it works; a lock whose heartbeat is older
+    than the lease is considered abandoned and may be taken over.
+    """
+
+    __tablename__ = "indexer_lock"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    owner: Mapped[str] = mapped_column(String(64), nullable=False)
+    heartbeat: Mapped[float] = mapped_column(Float, nullable=False)
 
 
 def make_engine(database_url: str) -> Engine:
@@ -244,6 +266,106 @@ def set_state(session: Session, key: str, value: str) -> None:
 def get_all_state(session: Session) -> dict[str, str]:
     """Return every state key/value pair."""
     return {r.key: r.value for r in session.scalars(select(IndexerState))}
+
+
+# --- single-writer lock --------------------------------------------------------
+
+
+def _rowcount(result: Any) -> int:
+    """Rows affected by an ``UPDATE``/``DELETE`` (Session.execute is typed loosely)."""
+    return int(getattr(result, "rowcount", 0))
+
+
+@dataclass
+class WriterLock:
+    """Outcome of :func:`acquire_writer_lock`."""
+
+    acquired: bool
+    #: Current holder (owner token) when the lock was not acquired.
+    holder: str | None = None
+    #: Unix timestamp of the holder's last heartbeat.
+    heartbeat: float | None = None
+
+    def age_seconds(self, now: float | None = None) -> float | None:
+        """Seconds since the holder's last heartbeat, or ``None`` if unknown."""
+        if self.heartbeat is None:
+            return None
+        return max(0.0, (now if now is not None else time.time()) - self.heartbeat)
+
+
+def acquire_writer_lock(
+    session: Session,
+    owner: str,
+    lease_seconds: float,
+    *,
+    force: bool = False,
+    now: float | None = None,
+) -> WriterLock:
+    """Try to become the database's single writer.
+
+    Succeeds when the lock is free, already held by ``owner``, abandoned
+    (heartbeat older than ``lease_seconds``), or ``force`` is set. The claim is
+    a single conditional ``UPDATE`` so two processes cannot both win. Caller
+    commits inside this function.
+    """
+    now = time.time() if now is None else now
+    stale_before = now - lease_seconds
+
+    row = session.get(IndexerLock, LOCK_ROW_ID)
+    if row is None:
+        session.add(IndexerLock(id=LOCK_ROW_ID, owner=owner, heartbeat=now))
+        try:
+            session.commit()
+            return WriterLock(acquired=True)
+        except IntegrityError:
+            # Another process inserted the row first; fall through to the update.
+            session.rollback()
+            row = session.get(IndexerLock, LOCK_ROW_ID)
+
+    can_claim = force or row is None or row.owner == owner or row.heartbeat < stale_before
+    if can_claim:
+        conditions = [IndexerLock.id == LOCK_ROW_ID]
+        if not force:
+            conditions.append(or_(IndexerLock.owner == owner, IndexerLock.heartbeat < stale_before))
+        result = session.execute(
+            update(IndexerLock).where(*conditions).values(owner=owner, heartbeat=now)
+        )
+        session.commit()
+        if _rowcount(result) == 1:
+            return WriterLock(acquired=True)
+        row = session.get(IndexerLock, LOCK_ROW_ID)
+
+    if row is None:  # pragma: no cover - only if the row vanished mid-claim
+        return WriterLock(acquired=False)
+    return WriterLock(acquired=False, holder=row.owner, heartbeat=row.heartbeat)
+
+
+def renew_writer_lock(session: Session, owner: str, *, now: float | None = None) -> bool:
+    """Refresh the heartbeat if ``owner`` still holds the lock. Returns success."""
+    now = time.time() if now is None else now
+    result = session.execute(
+        update(IndexerLock)
+        .where(IndexerLock.id == LOCK_ROW_ID, IndexerLock.owner == owner)
+        .values(heartbeat=now)
+    )
+    session.commit()
+    return _rowcount(result) == 1
+
+
+def release_writer_lock(session: Session, owner: str) -> None:
+    """Delete the lock row if ``owner`` holds it (no-op otherwise)."""
+    session.execute(
+        delete(IndexerLock).where(IndexerLock.id == LOCK_ROW_ID, IndexerLock.owner == owner)
+    )
+    session.commit()
+
+
+def get_writer_lock(session: Session) -> WriterLock:
+    """Return the current lock holder (``acquired=False`` when free)."""
+    row = session.get(IndexerLock, LOCK_ROW_ID)
+    if row is None:
+        return WriterLock(acquired=False)
+    return WriterLock(acquired=False, holder=row.owner, heartbeat=row.heartbeat)
 
 
 # --- events --------------------------------------------------------------------

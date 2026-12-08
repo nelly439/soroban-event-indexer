@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import random
 import threading
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,7 +28,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from . import db
 from .config import Config
 from .decoder import decode_or_marker
-from .rpc import EventsPage, RawEvent, RetentionWindowError, RpcClient, RpcError
+from .rpc import (
+    EventsPage,
+    RateLimitedError,
+    RawEvent,
+    RetentionWindowError,
+    RpcClient,
+    RpcError,
+)
 
 log = logging.getLogger("soroban_indexer.indexer")
 
@@ -44,6 +52,10 @@ def jittered(delay: float, rand: Callable[[], float] | None = None) -> float:
     """
     r = (rand or _random)()
     return delay / 2 + delay / 2 * r
+
+
+class WriterLockError(Exception):
+    """Another indexer holds the writer lock, or this one lost it."""
 
 
 def event_to_row(ev: RawEvent) -> dict[str, Any]:
@@ -142,6 +154,51 @@ class Indexer:
         self.config = config
         self.rpc = rpc
         self.session_factory = session_factory
+        self.owner = uuid.uuid4().hex
+        self._locked = False
+
+    # -- single-writer lock ---------------------------------------------------
+
+    def acquire_writer(self, force: bool = False) -> None:
+        """Become the database's single writer or raise :class:`WriterLockError`."""
+        with self.session_factory() as session:
+            info = db.acquire_writer_lock(
+                session, self.owner, self.config.writer_lease_seconds, force=force
+            )
+        if not info.acquired:
+            age = info.age_seconds()
+            when = f"{age:.0f}s ago" if age is not None else "recently"
+            raise WriterLockError(
+                f"another indexer (owner {info.holder or 'unknown'}) renewed the writer lock "
+                f"{when}. Only one indexer may write to a database: stop it, pass --force to "
+                f"take over, or wait up to {self.config.writer_lease_seconds:g}s for the lease "
+                "to expire."
+            )
+        self._locked = True
+
+    def _renew_writer(self, session: Session) -> bool:
+        """Renew using an existing session; clears the flag if the lock was lost."""
+        if not self._locked:
+            return True
+        ok = db.renew_writer_lock(session, self.owner)
+        if not ok:
+            self._locked = False
+        return ok
+
+    def release_writer(self) -> None:
+        """Give up the writer lock so another process can start immediately."""
+        if not self._locked:
+            return
+        self._locked = False
+        with self.session_factory() as session:
+            db.release_writer_lock(session, self.owner)
+
+    def _ensure_locked(self) -> bool:
+        """Acquire the lock if we do not hold it. Returns True if acquired here."""
+        if self._locked:
+            return False
+        self.acquire_writer(force=False)
+        return True
 
     # -- position -------------------------------------------------------------
 
@@ -180,36 +237,48 @@ class Indexer:
     def poll_once(self, stop: threading.Event | None = None) -> PollResult:
         """Fetch pages until a short page is returned, storing each one.
 
-        If ``stop`` is set, returns after the current page (every page is
-        committed, so the next run resumes exactly there). Raises
+        Takes the single-writer lock for the duration (and releases it if this
+        call acquired it). If ``stop`` is set, returns after the current page
+        (every page is committed, so the next run resumes exactly there).
+        Raises :class:`WriterLockError` if another indexer is writing, and
         :class:`~soroban_indexer.rpc.RpcError` on RPC failure; whatever was
         committed before the failure is kept and resumes cleanly.
         """
         new_events = 0
         pages = 0
         latest: int | None = None
-        with self.session_factory() as session:
-            cursor, start = self._resolve_position(session)
-            while True:
-                try:
-                    page = self.rpc.get_events(
-                        start_ledger=start,
-                        cursor=cursor,
-                        limit=self.config.page_limit,
-                        contract_ids=self.config.contract_ids,
-                    )
-                except RetentionWindowError as err:
-                    err.args = (retention_help(err, cursor is not None, start),)
-                    raise
-                pages += 1
-                new_events += self._store_page(session, page)
-                latest = page.latest_ledger if page.latest_ledger is not None else latest
-                short = len(page.events) < self.config.page_limit
-                stalled = page.cursor is None or page.cursor == cursor
-                if page.cursor:
-                    cursor, start = page.cursor, None
-                if short or stalled or (stop is not None and stop.is_set()):
-                    break
+        acquired_here = self._ensure_locked()
+        try:
+            with self.session_factory() as session:
+                cursor, start = self._resolve_position(session)
+                while True:
+                    if not self._renew_writer(session):
+                        raise WriterLockError(
+                            "lost the writer lock to another process; stopping so the two "
+                            "indexers cannot write out of order"
+                        )
+                    try:
+                        page = self.rpc.get_events(
+                            start_ledger=start,
+                            cursor=cursor,
+                            limit=self.config.page_limit,
+                            contract_ids=self.config.contract_ids,
+                        )
+                    except RetentionWindowError as err:
+                        err.args = (retention_help(err, cursor is not None, start),)
+                        raise
+                    pages += 1
+                    new_events += self._store_page(session, page)
+                    latest = page.latest_ledger if page.latest_ledger is not None else latest
+                    short = len(page.events) < self.config.page_limit
+                    stalled = page.cursor is None or page.cursor == cursor
+                    if page.cursor:
+                        cursor, start = page.cursor, None
+                    if short or stalled or (stop is not None and stop.is_set()):
+                        break
+        finally:
+            if acquired_here:
+                self.release_writer()
         return PollResult(new_events=new_events, pages=pages, cursor=cursor, latest_ledger=latest)
 
     # -- loop -------------------------------------------------------------------
@@ -219,52 +288,71 @@ class Indexer:
         stop: threading.Event | None = None,
         max_polls: int | None = None,
         on_poll: Callable[[PollResult], None] | None = None,
+        force_lock: bool = False,
     ) -> None:
         """Poll until ``stop`` is set (or ``max_polls`` successful polls happen).
 
-        Never raises: RPC errors and unexpected exceptions are logged and
-        retried with exponential backoff capped at ``BACKOFF_MAX_SECONDS``.
-        Each retry waits a random time between half and all of the current
-        backoff (see :func:`jittered`).
+        Takes the single-writer lock for the whole run and releases it on exit.
+        If another indexer holds it and ``force_lock`` is false, logs and
+        returns without polling. Once running it never raises: RPC errors and
+        unexpected exceptions are logged and retried with exponential backoff
+        capped at ``BACKOFF_MAX_SECONDS``. Each retry waits a random time
+        between half and all of the current backoff (see :func:`jittered`).
         """
         stop = stop or threading.Event()
-        backoff = self.config.backoff_initial_seconds
-        polls = 0
-        log.info(
-            "indexer started: rpc=%s contracts=%s page_limit=%s interval=%ss",
-            self.config.rpc_url,
-            ",".join(self.config.contract_ids) or "<all>",
-            self.config.page_limit,
-            self.config.poll_interval_seconds,
-        )
-        while not stop.is_set():
-            try:
-                result = self.poll_once(stop)
-            except RetentionWindowError as err:
-                delay = jittered(backoff)
-                log.error("RPC retention window error (retrying in %.1fs): %s", delay, err)
-            except RpcError as err:
-                delay = jittered(backoff)
-                log.warning("RPC error, retrying in %.1fs: %s", delay, err)
-            except Exception:  # noqa: BLE001 - the loop must never die
-                delay = jittered(backoff)
-                log.exception("unexpected error in indexer loop, retrying in %.1fs", delay)
-            else:
-                if result.new_events or result.pages > 1:
-                    log.info(
-                        "indexed %d new events in %d page(s); latest ledger %s",
-                        result.new_events,
-                        result.pages,
-                        result.latest_ledger,
-                    )
-                if on_poll is not None:
-                    on_poll(result)
-                polls += 1
-                backoff = self.config.backoff_initial_seconds
-                if max_polls is not None and polls >= max_polls:
+        try:
+            self.acquire_writer(force=force_lock)
+        except WriterLockError as err:
+            log.error("cannot start indexer: %s", err)
+            return
+        try:
+            backoff = self.config.backoff_initial_seconds
+            polls = 0
+            log.info(
+                "indexer started: rpc=%s contracts=%s page_limit=%s interval=%ss",
+                self.config.rpc_url,
+                ",".join(self.config.contract_ids) or "<all>",
+                self.config.page_limit,
+                self.config.poll_interval_seconds,
+            )
+            while not stop.is_set():
+                try:
+                    result = self.poll_once(stop)
+                except WriterLockError as err:
+                    log.error("%s", err)
                     break
-                stop.wait(self.config.poll_interval_seconds)
-                continue
-            stop.wait(delay)
-            backoff = min(max(backoff * 2, 0.1), self.config.backoff_max_seconds)
+                except RetentionWindowError as err:
+                    delay = jittered(backoff)
+                    log.error("RPC retention window error (retrying in %.1fs): %s", delay, err)
+                except RateLimitedError as err:
+                    delay = jittered(backoff)
+                    if err.retry_after is not None:
+                        delay = max(delay, err.retry_after)
+                    log.warning("RPC rate limited, retrying in %.1fs: %s", delay, err)
+                except RpcError as err:
+                    delay = jittered(backoff)
+                    log.warning("RPC error, retrying in %.1fs: %s", delay, err)
+                except Exception:  # noqa: BLE001 - the loop must never die
+                    delay = jittered(backoff)
+                    log.exception("unexpected error in indexer loop, retrying in %.1fs", delay)
+                else:
+                    if result.new_events or result.pages > 1:
+                        log.info(
+                            "indexed %d new events in %d page(s); latest ledger %s",
+                            result.new_events,
+                            result.pages,
+                            result.latest_ledger,
+                        )
+                    if on_poll is not None:
+                        on_poll(result)
+                    polls += 1
+                    backoff = self.config.backoff_initial_seconds
+                    if max_polls is not None and polls >= max_polls:
+                        break
+                    stop.wait(self.config.poll_interval_seconds)
+                    continue
+                stop.wait(delay)
+                backoff = min(max(backoff * 2, 0.1), self.config.backoff_max_seconds)
+        finally:
+            self.release_writer()
         log.info("indexer stopped")

@@ -19,9 +19,10 @@ def env(monkeypatch, tmp_path):
 class FakeRpcClient(FakeRpc):
     instances: list["FakeRpcClient"] = []
 
-    def __init__(self, url, timeout=30.0):
+    def __init__(self, url, timeout=30.0, max_rps=0.0):
         super().__init__([rpc_event(1), rpc_event(2)], latest=5)
         self.url = url
+        self.max_rps = max_rps
         FakeRpcClient.instances.append(self)
 
     def __enter__(self):
@@ -62,6 +63,29 @@ def test_index_once_reports_rpc_failure(env, monkeypatch):
 
     monkeypatch.setattr(cli, "RpcClient", Failing)
     assert cli.main(["index", "--once"]) == 1
+
+
+def test_index_once_reports_writer_lock_failure(env, monkeypatch):
+    monkeypatch.setattr(cli, "RpcClient", FakeRpcClient)
+
+    def boom(self):
+        raise cli.WriterLockError("held by another indexer")
+
+    monkeypatch.setattr(cli.Indexer, "poll_once", boom)
+    assert cli.main(["index", "--once"]) == 1
+
+
+def test_index_force_flag_is_passed_to_run_forever(env, monkeypatch):
+    monkeypatch.setattr(cli, "RpcClient", FakeRpcClient)
+    seen = {}
+
+    def fake_run_forever(self, stop=None, force_lock=False, **kw):
+        seen["force"] = force_lock
+        stop.set()
+
+    monkeypatch.setattr(cli.Indexer, "run_forever", fake_run_forever)
+    assert cli.main(["index", "--force"]) == 0
+    assert seen["force"] is True
 
 
 def test_index_loop_stops(env, monkeypatch):

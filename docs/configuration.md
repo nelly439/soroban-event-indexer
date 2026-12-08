@@ -20,8 +20,10 @@ When running with Docker Compose, put overrides in a `.env` file next to
 | `POLL_INTERVAL_SECONDS` | `5` | Pause between polls once the indexer has caught up. Ledgers close roughly every 5–6 s. |
 | `PAGE_LIMIT` | `100` | Events per `getEvents` request, `1`–`10000`. Larger pages backfill faster. |
 | `RPC_TIMEOUT_SECONDS` | `30` | HTTP timeout per RPC request. Minimum `0.1`. |
+| `RPC_MAX_RPS` | `0` | Client-side cap on RPC requests per second, e.g. `5`. `0` means no cap: only HTTP 429 responses (and their `Retry-After`) slow the indexer down. Minimum `0`. |
 | `BACKOFF_INITIAL_SECONDS` | `1` | First retry delay after an RPC error. Doubles on each consecutive failure. The actual wait is random, between half and all of the current delay. |
 | `BACKOFF_MAX_SECONDS` | `60` | Upper bound for the retry delay. Must be ≥ `BACKOFF_INITIAL_SECONDS`. |
+| `WRITER_LEASE_SECONDS` | `120` | How long the single-writer lock stays valid without a heartbeat. If an indexer is killed, another may start after this many seconds (or at once with `soroban-indexer index --force`). Must be ≥ `1`. |
 | `API_HOST` | `0.0.0.0` | Interface the REST API binds to. |
 | `API_PORT` | `8000` | Port the REST API listens on. |
 | `CORS_ORIGINS` | `*` | Comma-separated origins allowed to call the API from a browser, or `*`. |

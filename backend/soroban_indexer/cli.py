@@ -24,7 +24,7 @@ from sqlalchemy import delete
 
 from . import __version__, db
 from .config import Config, ConfigError, load_config
-from .indexer import Indexer
+from .indexer import Indexer, WriterLockError
 from .rpc import RpcClient, RpcError
 
 log = logging.getLogger("soroban_indexer")
@@ -40,7 +40,7 @@ def setup_logging(level: str) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
-def cmd_index(config: Config, once: bool) -> int:
+def cmd_index(config: Config, once: bool, force: bool = False) -> int:
     """Run the indexer until SIGINT/SIGTERM (or a single poll with ``once``)."""
     engine = db.make_engine(config.database_url)
     db.init_db(engine)
@@ -53,11 +53,16 @@ def cmd_index(config: Config, once: bool) -> int:
     signal.signal(signal.SIGINT, _handle)
     signal.signal(signal.SIGTERM, _handle)
 
-    with RpcClient(config.rpc_url, timeout=config.rpc_timeout_seconds) as rpc:
+    with RpcClient(
+        config.rpc_url, timeout=config.rpc_timeout_seconds, max_rps=config.rpc_max_rps
+    ) as rpc:
         indexer = Indexer(config, rpc, db.make_session_factory(engine))
         if once:
             try:
                 result = indexer.poll_once()
+            except WriterLockError as err:
+                log.error("poll failed: %s", err)
+                return 1
             except RpcError as err:
                 log.error("poll failed: %s", err)
                 return 1
@@ -72,7 +77,7 @@ def cmd_index(config: Config, once: bool) -> int:
                 )
             )
             return 0
-        indexer.run_forever(stop)
+        indexer.run_forever(stop, force_lock=force)
     return 0
 
 
@@ -134,6 +139,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     p_index = sub.add_parser("index", help="run the polling indexer")
     p_index.add_argument("--once", action="store_true", help="poll once, print a summary, exit")
+    p_index.add_argument(
+        "--force",
+        action="store_true",
+        help="start even if another indexer holds the single-writer lock (unsafe)",
+    )
     sub.add_parser("serve", help="run the REST API")
     sub.add_parser("init-db", help="create database tables")
     sub.add_parser("reset-cursor", help="forget the stored cursor and start ledger")
@@ -151,7 +161,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     setup_logging(config.log_level)
     if args.command == "index":
-        return cmd_index(config, once=args.once)
+        return cmd_index(config, once=args.once, force=args.force)
     if args.command == "serve":
         return cmd_serve(config)
     if args.command == "init-db":

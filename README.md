@@ -128,7 +128,8 @@ against PostgreSQL (the test database is wiped).
 * `CONTRACT_IDS` accepts at most 25 contracts (an RPC limit: 5 filters × 5 IDs).
   To index more, leave it empty (all contracts) or run several indexers with
   separate databases.
-* Only one indexer process may write to a given database.
+* Only one indexer process may write to a given database. This is enforced with
+  a single-writer lock; see [docs/operations.md](docs/operations.md).
 
 ## License
 

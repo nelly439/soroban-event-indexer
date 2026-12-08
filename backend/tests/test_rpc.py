@@ -1,15 +1,20 @@
 import json
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 
 import httpx
 import pytest
 
 from soroban_indexer.rpc import (
+    RateLimitedError,
     RawEvent,
     RetentionWindowError,
     RpcClient,
     RpcError,
+    TokenBucket,
     build_filters,
     build_get_events_params,
+    parse_retry_after,
 )
 
 from .helpers import OTHER, TOKEN, rpc_event
@@ -190,3 +195,88 @@ def test_request_ids_increment():
     c.get_latest_ledger()
     c.get_latest_ledger()
     assert rec.requests[1]["id"] == rec.requests[0]["id"] + 1
+
+
+def test_rate_limit_retry_after_seconds_header():
+    rec = Recorder(httpx.Response(429, headers={"Retry-After": "7"}, text="slow down"))
+    with pytest.raises(RateLimitedError) as exc:
+        client(rec).get_latest_ledger()
+    assert exc.value.code == 429
+    assert exc.value.retry_after == 7.0
+
+
+def test_rate_limit_retry_after_http_date_header():
+    when = datetime.now(UTC) + timedelta(seconds=30)
+    header = format_datetime(when, usegmt=True)
+    rec = Recorder(httpx.Response(429, headers={"Retry-After": header}))
+    with pytest.raises(RateLimitedError) as exc:
+        client(rec).get_latest_ledger()
+    assert exc.value.retry_after is not None
+    assert 20 <= exc.value.retry_after <= 31
+
+
+def test_rate_limit_without_retry_after_header():
+    rec = Recorder(httpx.Response(429))
+    with pytest.raises(RateLimitedError) as exc:
+        client(rec).get_latest_ledger()
+    assert exc.value.retry_after is None
+
+
+@pytest.mark.parametrize(
+    ("value", "now", "expected"),
+    [
+        (None, 0.0, None),
+        ("", 0.0, None),
+        ("5", 0.0, 5.0),
+        (" 2.5 ", 0.0, 2.5),
+        ("-3", 0.0, 0.0),
+        ("not a date", 0.0, None),
+        ("Wed, 21 Oct 2015 07:28:00 GMT", 1_445_412_480.0, 0.0),  # already past -> 0
+        ("Wed, 21 Oct 2015 07:29:00 GMT", 1_445_412_480.0, 60.0),
+    ],
+)
+def test_parse_retry_after(value, now, expected):
+    assert parse_retry_after(value, now=now) == expected
+
+
+def test_client_applies_rate_limiter_before_each_call(monkeypatch):
+    rec = Recorder(ok({"sequence": 1}))
+    c = RpcClient("http://rpc.test", transport=httpx.MockTransport(rec), max_rps=5)
+    assert c._limiter is not None
+    acquired = []
+    monkeypatch.setattr(c._limiter, "acquire", lambda: acquired.append(1))
+    c.get_latest_ledger()
+    assert acquired == [1]
+
+
+def test_client_without_rate_limit_has_no_limiter():
+    rec = Recorder(ok({"sequence": 1}))
+    c = RpcClient("http://rpc.test", transport=httpx.MockTransport(rec))
+    assert c._limiter is None
+
+
+def test_token_bucket_waits_until_a_token_refills():
+    now = [0.0]
+    sleeps = []
+
+    def clock() -> float:
+        return now[0]
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    bucket = TokenBucket(rate=2.0, capacity=2.0, clock=clock, sleep=sleep)
+    bucket.acquire()  # 2 tokens -> 1
+    bucket.acquire()  # 1 token -> 0
+    assert sleeps == []
+    bucket.acquire()  # empty: needs 0.5s to refill one token at 2/s
+    assert sleeps == [0.5]
+    assert bucket.tokens == pytest.approx(0.0)
+
+
+def test_token_bucket_disabled_rate_never_sleeps():
+    sleeps = []
+    bucket = TokenBucket(rate=0.0, sleep=sleeps.append)
+    bucket.acquire()
+    assert sleeps == []
