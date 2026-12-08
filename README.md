@@ -21,6 +21,8 @@ Stellar RPC ──getEvents──▶ indexer ──▶ SQLite / PostgreSQL ◀�
 * **Provable completeness**: scanned ledger ranges are recorded, so
   `soroban-indexer audit` can find holes and `soroban-indexer backfill` can fill
   an explicit range without disturbing the live cursor.
+* **Live updates**: `GET /events/stream` follows new events over Server-Sent
+  Events, with resumable `Last-Event-ID` and the same filters as `GET /events`.
 * **Zero-config start**: defaults to SQLite and the public testnet RPC.
 
 ## Quick start (Docker)

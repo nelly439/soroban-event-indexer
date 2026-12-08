@@ -25,6 +25,11 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `soroban-indexer audit [--from L] [--to L]`: print scanned-ledger gaps and
   the part older than RPC retention as JSON; exits `1` when actionable gaps
   exist.
+- `GET /events/stream`: Server-Sent Events that follow new events (oldest
+  first) with the same filters as `GET /events`. Supports a `from_ledger`
+  replay, `limit`, a `cursor` query parameter and resumable `Last-Event-ID`;
+  idle streams send keep-alive comments. It polls the database, so it works
+  with multiple API replicas.
 - `GET /metrics`: Prometheus text-format gauges for event counters, per-type
   breakdown, indexer lag and last-seen ledger. Unknown values are omitted.
 - `GET /health` now reports `indexer.last_poll_at`, `last_poll_age_seconds`

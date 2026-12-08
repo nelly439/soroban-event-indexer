@@ -512,14 +512,9 @@ class EventPage:
     has_more: bool
 
 
-def query_events(session: Session, q: EventQuery) -> EventPage:
-    """Return one page of events for the filters in ``q``, newest first.
-
-    Order is ``ledger DESC, id DESC``. ``q.after`` continues after a previous
-    page (keyset pagination): it stays fast on deep pages, and events indexed
-    between two requests do not shift the pages.
-    """
-    conditions = []
+def event_conditions(q: EventQuery) -> list[Any]:
+    """SQLAlchemy conditions for the attribute filters in ``q``."""
+    conditions: list[Any] = []
     if q.contract_id:
         conditions.append(Event.contract_id == q.contract_id)
     if q.type:
@@ -536,6 +531,17 @@ def query_events(session: Session, q: EventQuery) -> EventPage:
         conditions.append(Event.ledger >= q.from_ledger)
     if q.to_ledger is not None:
         conditions.append(Event.ledger <= q.to_ledger)
+    return conditions
+
+
+def query_events(session: Session, q: EventQuery) -> EventPage:
+    """Return one page of events for the filters in ``q``, newest first.
+
+    Order is ``ledger DESC, id DESC``. ``q.after`` continues after a previous
+    page (keyset pagination): it stays fast on deep pages, and events indexed
+    between two requests do not shift the pages.
+    """
+    conditions = event_conditions(q)
 
     total = None
     if q.with_total:
@@ -554,6 +560,37 @@ def query_events(session: Session, q: EventQuery) -> EventPage:
     )
     rows = list(session.scalars(stmt))
     return EventPage(rows=rows[: q.limit], total=total, has_more=len(rows) > q.limit)
+
+
+def query_events_after(
+    session: Session,
+    q: EventQuery,
+    after: tuple[int, str] | None,
+    limit: int,
+) -> list[Event]:
+    """Return up to ``limit`` events strictly after ``(ledger, id)``, oldest first.
+
+    This is the tail direction used by the SSE stream. ``after=None`` means
+    from the beginning. Filters from ``q`` still apply.
+    """
+    conditions = event_conditions(q)
+    if after is not None:
+        ledger, event_id = after
+        conditions.append(
+            or_(Event.ledger > ledger, and_(Event.ledger == ledger, Event.id > event_id))
+        )
+    stmt = (
+        select(Event).where(*conditions).order_by(Event.ledger.asc(), Event.id.asc()).limit(limit)
+    )
+    return list(session.scalars(stmt))
+
+
+def latest_event_position(session: Session) -> tuple[int, str] | None:
+    """``(ledger, id)`` of the newest stored event, or ``None`` if empty."""
+    row = session.execute(
+        select(Event.ledger, Event.id).order_by(Event.ledger.desc(), Event.id.desc()).limit(1)
+    ).first()
+    return (int(row.ledger), row.id) if row else None
 
 
 def list_contracts(session: Session) -> list[dict[str, Any]]:

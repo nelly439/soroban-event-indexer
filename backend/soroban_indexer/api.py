@@ -6,21 +6,24 @@ below at runtime; with postponed evaluation it would mistake the session
 dependency for a query parameter.
 """
 
+import asyncio
 import base64
 import binascii
+import json
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__, db
@@ -29,6 +32,10 @@ from .config import Config, load_config
 log = logging.getLogger("soroban_indexer.api")
 
 MAX_LIMIT = 500
+
+#: Server-Sent Events tuning: rows fetched per query and idle keep-alive period.
+SSE_BATCH_SIZE = 100
+SSE_HEARTBEAT_SECONDS = 15.0
 
 #: Clock used for poll-age calculations; tests replace it.
 _now: Callable[[], datetime] = lambda: datetime.now(UTC)  # noqa: E731
@@ -249,6 +256,17 @@ def decode_cursor(cursor: str) -> tuple[int, str]:
         raise ApiError(
             400, "bad_request", "invalid cursor: use a next_cursor value returned by this API"
         ) from exc
+
+
+def _sse_event(row: dict[str, Any]) -> str:
+    """Format one event as a Server-Sent Events message.
+
+    ``id`` is the same opaque cursor shape as ``next_cursor``; EventSource sends
+    it back as ``Last-Event-ID`` on reconnect, which resumes after this event.
+    """
+    event_id = encode_cursor(row["ledger"], row["id"])
+    payload = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+    return f"id: {event_id}\ndata: {payload}\n\n"
 
 
 # --- errors --------------------------------------------------------------------
@@ -474,6 +492,132 @@ def create_app(config: Config | None = None, engine: Engine | None = None) -> Fa
             limit=limit,
             offset=offset,
             next_cursor=encode_cursor(last.ledger, last.id) if page.has_more and last else None,
+        )
+
+    @app.get(
+        "/events/stream",
+        responses={
+            200: {
+                "content": {"text/event-stream": {}},
+                "description": "Server-Sent Events; each message is one event",
+            },
+            400: {"model": ErrorResponse},
+            **_ERROR_RESPONSES,
+        },
+    )
+    async def stream_events(
+        request: Request,
+        contract_id: Annotated[
+            str | None, Query(max_length=64, description="Exact contract strkey (C...).")
+        ] = None,
+        type: Annotated[  # noqa: A002 - public query parameter name
+            Literal["contract", "system", "diagnostic"] | None,
+            Query(description="Event type."),
+        ] = None,
+        topic0: Annotated[str | None, Query(description="Exact match on topic 0.")] = None,
+        topic1: Annotated[str | None, Query(description="Exact match on topic 1.")] = None,
+        topic2: Annotated[str | None, Query(description="Exact match on topic 2.")] = None,
+        topic3: Annotated[str | None, Query(description="Exact match on topic 3.")] = None,
+        from_ledger: Annotated[int | None, Query(ge=0, description="Inclusive.")] = None,
+        to_ledger: Annotated[int | None, Query(ge=0, description="Inclusive.")] = None,
+        cursor: Annotated[
+            str | None,
+            Query(
+                max_length=200,
+                description=(
+                    "Resume after this position: a `next_cursor` from `/events` or an SSE `id`. "
+                    "Falls back to the `Last-Event-ID` request header."
+                ),
+            ),
+        ] = None,
+        limit: Annotated[
+            int | None,
+            Query(
+                ge=1,
+                le=1_000_000,
+                description="Close after this many events. Omit to stream until disconnect.",
+            ),
+        ] = None,
+        poll_interval: Annotated[
+            float,
+            Query(ge=0.05, le=60, description="Seconds between database polls."),
+        ] = 1.0,
+    ) -> StreamingResponse:
+        """Stream events as Server-Sent Events, oldest first.
+
+        With no cursor and no `from_ledger`, only events indexed after the
+        connection opens are sent. With `from_ledger`, matching history is
+        replayed and then followed live. Reconnects resume after the last
+        received `id` via `Last-Event-ID`, so no event is skipped. Filters are
+        the same as `GET /events`. `limit` is useful for scripts and tests.
+        """
+        if from_ledger is not None and to_ledger is not None and from_ledger > to_ledger:
+            raise ApiError(
+                400, "bad_request", "from_ledger must be less than or equal to to_ledger"
+            )
+        query = db.EventQuery(
+            contract_id=contract_id,
+            type=type,
+            topic0=topic0,
+            topic1=topic1,
+            topic2=topic2,
+            topic3=topic3,
+            from_ledger=from_ledger,
+            to_ledger=to_ledger,
+            with_total=False,
+        )
+
+        def latest_position() -> tuple[int, str] | None:
+            with session_factory() as session:
+                return db.latest_event_position(session)
+
+        def fetch(position: tuple[int, str] | None) -> list[dict[str, Any]]:
+            with session_factory() as session:
+                rows = db.query_events_after(session, query, position, SSE_BATCH_SIZE)
+                return [r.to_dict() for r in rows]
+
+        after: tuple[int, str] | None
+        resume = cursor or request.headers.get("last-event-id")
+        if resume is not None:
+            after = decode_cursor(resume)
+        elif from_ledger is not None:
+            after = (from_ledger - 1, "")
+        else:
+            after = await run_in_threadpool(latest_position)
+
+        async def generate() -> AsyncIterator[str]:
+            nonlocal after
+            sent = 0
+            idle = 0.0
+            while True:
+                if await request.is_disconnected():
+                    return
+                rows = await run_in_threadpool(fetch, after)
+                if rows:
+                    idle = 0.0
+                    for row in rows:
+                        yield _sse_event(row)
+                        after = (row["ledger"], row["id"])
+                        sent += 1
+                        if limit is not None and sent >= limit:
+                            return
+                    continue
+                if limit is not None and sent >= limit:
+                    return
+                idle += poll_interval
+                if idle >= SSE_HEARTBEAT_SECONDS:
+                    yield ": keep-alive\n\n"
+                    idle = 0.0
+                await asyncio.sleep(poll_interval)
+
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
         )
 
     @app.get(

@@ -1,3 +1,4 @@
+import json
 import re
 from datetime import UTC, datetime, timedelta
 
@@ -425,6 +426,7 @@ def test_openapi_lists_all_routes(client):
     assert set(paths) == {
         "/health",
         "/events",
+        "/events/stream",
         "/events/{event_id}",
         "/contracts",
         "/stats",
@@ -443,6 +445,97 @@ def test_create_app_from_config_url(tmp_path):
     app = create_app(Config(database_url=f"sqlite:///{tmp_path / 'x.db'}"))
     with TestClient(app) as c:
         assert c.get("/health").status_code == 200
+
+
+def parse_sse(lines):
+    """Collect ``(id, payload)`` pairs from an SSE line iterator."""
+    events = []
+    current_id = None
+    for line in lines:
+        if line.startswith("id: "):
+            current_id = line[4:]
+        elif line.startswith("data: "):
+            events.append((current_id, json.loads(line[6:])))
+        elif line == "":
+            current_id = None
+    return events
+
+
+def stream_params(**kw):
+    params = {"poll_interval": 0.05, **kw}
+    return params
+
+
+def test_stream_replays_from_ledger_oldest_first_and_stops_at_limit(client):
+    with client.stream(
+        "GET", "/events/stream", params=stream_params(from_ledger=102, limit=3)
+    ) as r:
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("text/event-stream")
+        events = parse_sse(r.iter_lines())
+    assert [e["ledger"] for _, e in events] == [102, 103, 103]
+    assert {e["id"] for _, e in events} == {e["id"] for e in SEED if e["ledger"] in (102, 103)}
+    assert all(event_id for event_id, _ in events)  # every message has an SSE id
+
+
+def test_stream_resumes_from_last_event_id(client):
+    with client.stream(
+        "GET", "/events/stream", params=stream_params(from_ledger=100, limit=2)
+    ) as r:
+        first = parse_sse(r.iter_lines())
+    last_id = first[-1][0]
+    assert [e["ledger"] for _, e in first] == [100, 101]
+
+    with client.stream(
+        "GET",
+        "/events/stream",
+        params=stream_params(limit=1),
+        headers={"Last-Event-ID": last_id},
+    ) as r:
+        second = parse_sse(r.iter_lines())
+    assert [e["ledger"] for _, e in second] == [102]
+
+
+def test_stream_accepts_cursor_query_parameter(client):
+    from soroban_indexer.api import encode_cursor
+
+    cursor = encode_cursor(101, SEED[1]["id"])  # after the ledger-101 event
+    with client.stream("GET", "/events/stream", params=stream_params(cursor=cursor, limit=1)) as r:
+        events = parse_sse(r.iter_lines())
+    assert [e["ledger"] for _, e in events] == [102]
+
+
+def test_stream_filters_by_contract(client):
+    with client.stream(
+        "GET",
+        "/events/stream",
+        params=stream_params(from_ledger=100, contract_id=OTHER, limit=2),
+    ) as r:
+        events = parse_sse(r.iter_lines())
+    assert [e["contract_id"] for _, e in events] == [OTHER, OTHER]
+    assert [e["ledger"] for _, e in events] == [102, 103]
+
+
+def test_stream_rejects_bad_cursor(client):
+    r = client.get("/events/stream", params={"cursor": "!!not-base64!!"})
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "bad_request"
+
+
+def test_stream_rejects_inverted_ledger_range(client):
+    r = client.get("/events/stream", params={"from_ledger": 10, "to_ledger": 5})
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "bad_request"
+
+
+def test_latest_event_position(session_factory):
+    with session_factory() as s:
+        assert db.latest_event_position(s) is None
+        rows = [event_to_row(RawEvent.from_rpc(e)) for e in SEED]
+        db.insert_events_ignore_duplicates(s, rows)
+        s.commit()
+        position = db.latest_event_position(s)
+    assert position is not None and position[0] == 104
 
 
 def test_render_metrics_keeps_large_numbers_exact():

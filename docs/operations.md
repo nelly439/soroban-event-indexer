@@ -7,8 +7,9 @@ The service is two processes sharing one database:
 * **indexer** (`soroban-indexer index`) polls Stellar RPC `getEvents` and writes
   events. Run exactly **one** per database; the indexer enforces this with a
   single-writer lock (see below).
-* **api** (`soroban-indexer serve`) answers HTTP requests. It only reads, so you
-  can run as many replicas as you like.
+* **api** (`soroban-indexer serve`) answers HTTP requests and streams live
+  events over SSE (`GET /events/stream`). It only reads (the stream polls the
+  database), so you can run as many replicas as you like.
 
 ## Guarantees
 

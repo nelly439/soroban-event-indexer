@@ -130,6 +130,40 @@ Two ways to page through results:
   offsets get slower, and new events arriving at the top shift every page by
   one.
 
+### `GET /events/stream`
+
+Live events as [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html),
+oldest first. The same filters as `GET /events` apply, plus:
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `from_ledger`, `to_ledger` | integer ≥ 0 | Inclusive bounds. With `from_ledger`, matching history is replayed before following live. |
+| `cursor` | string | Resume after a `next_cursor` from `/events` or an SSE `id`. The `Last-Event-ID` header is used when this is absent. |
+| `limit` | integer ≥ 1 | Close after this many events. Omit to stream until the client disconnects. |
+| `poll_interval` | 0.05–60, default 1 | Seconds between database polls. |
+
+With no cursor and no `from_ledger`, only events indexed after the connection
+opens are sent. Each message carries an `id` (the same opaque cursor shape as
+`next_cursor`) and a `data` line with one event (same shape as `GET /events`
+items):
+
+```text
+id: MTAwMTowMDA0Mjk5MjYyMjY3MzkyMDAwLTAwMDAwMDAwMDA
+data: {"id":"0004299262267392000-0000000000","ledger":1001,...}
+
+: keep-alive
+```
+
+Browsers reconnect automatically and send the last `id` as `Last-Event-ID`, so
+no event is skipped. Idle connections receive a `: keep-alive` comment every
+15 seconds to stop proxies closing them. The stream polls the database, so it
+works with any number of API replicas and does not depend on the indexer
+process. Responses set `Cache-Control: no-cache` and `X-Accel-Buffering: no`.
+
+```sh
+curl -N 'http://localhost:8000/events/stream?topic0=transfer&from_ledger=1000'
+```
+
 ### `GET /events/{id}`
 
 One event by its RPC id (same shape as an item above), or `404`.
